@@ -29,14 +29,15 @@ jobs:
 
       - name: Install CPU dependencies
         run: |
-          uv venv
-          uv pip install --no-deps -e .
+          uv venv --clear
           uv pip install \
+            --index-strategy unsafe-best-match \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             torch torchvision \
             pydantic httpx opencv-python-headless pillow "numpy<2.3.0" \
             pymupdf vtracer tex2typst typer transformers safetensors accelerate \
             fastapi uvicorn python-multipart pytest pytest-asyncio
+          uv pip install --no-deps -e .
 
       - name: Run unit and integration tests
-        run: uv run pytest -m "not e2e" -q -W error::pytest.PytestUnhandledThreadExceptionWarning
+        run: .venv/bin/pytest -m "not e2e" -q -W error::pytest.PytestUnhandledThreadExceptionWarning
