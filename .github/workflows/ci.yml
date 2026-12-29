@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Typst
+        uses: typst-community/setup-typst@v4
+        with:
+          typst-version: "0.14.2"
+
+      - name: Install CJK fallback fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU dependencies
+        run: |
+          uv venv
+          uv pip install --no-deps -e .
+          uv pip install \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            torch torchvision \
+            pydantic httpx opencv-python-headless pillow "numpy<2.3.0" \
+            pymupdf vtracer tex2typst typer transformers safetensors accelerate \
+            fastapi uvicorn python-multipart pytest pytest-asyncio
+
+      - name: Run unit and integration tests
+        run: uv run pytest -m "not e2e" -q -W error::pytest.PytestUnhandledThreadExceptionWarning

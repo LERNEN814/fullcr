@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FullCR — 泛 OCR 矢量文档重建工作台</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f2f6;
+      --border: #dfe3eb;
+      --ink: #161b26;
+      --muted: #5a6478;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --accent-soft: #eff4ff;
+      --ok: #15803d;
+      --ok-soft: #ecfdf3;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --err: #b91c1c;
+      --err-soft: #fef2f2;
+      --radius: 12px;
+      --shadow: 0 2px 10px rgba(16, 24, 40, 0.05);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--ink);
+      color: #fff;
+      font-weight: 700;
+      font-size: 14px;
+      display: grid;
+      place-items: center;
+      letter-spacing: -0.03em;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .env-badge {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+    }
+    .layout {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: grid;
+      grid-template-columns: 370px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+    }
+    .card + .card { margin-top: 16px; }
+    .card-title {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .dropzone {
+      border: 1.5px dashed #b9c3d4;
+      border-radius: 10px;
+      padding: 24px 16px;
+      text-align: center;
+      cursor: pointer;
+      background: var(--surface-alt);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .dropzone strong { display: block; font-size: 14px; margin-bottom: 4px; }
+    .dropzone small { color: var(--muted); font-size: 12px; }
+    .file-list {
+      margin: 10px 0 0;
+      padding: 0;
+      list-style: none;
+      max-height: 150px;
+      overflow-y: auto;
+    }
+    .file-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--surface-alt);
+      margin-top: 6px;
+      gap: 8px;
+    }
+    .file-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .file-size { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
+    .field { margin-top: 13px; }
+    .field label {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 5px;
+      color: #344054;
+    }
+    .field input[type="text"], .field input[type="password"] {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+      font-family: inherit;
+      background: #fff;
+    }
+    .field input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+    }
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--surface-alt);
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      padding: 7px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .segmented button.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      margin-top: 12px;
+      cursor: pointer;
+    }
+    .online-box {
+      margin-top: 10px;
+      padding: 12px;
+      border-radius: 9px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+    .hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: all 0.15s;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-alt); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      width: 100%;
+      padding: 11px 16px;
+      margin-top: 16px;
+      font-size: 14px;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .btn-danger { color: var(--err); border-color: #fecaca; }
+
+    .progress-wrap {
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+    }
+    .progress-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .bar-track {
+      height: 8px;
+      background: #dce2ee;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.25s ease;
+    }
+    .bar-fill.ok { background: var(--ok); }
+    .bar-fill.err { background: var(--err); }
+    .log-box {
+      margin-top: 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      max-height: 92px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .tabs { display: flex; gap: 6px; }
+    .tab-btn {
+      padding: 7px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+    }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: #344054;
+    }
+    .pill.ok { background: var(--ok-soft); border-color: #bbf7d0; color: var(--ok); }
+    .pill.warn { background: var(--warn-soft); border-color: #fde68a; color: var(--warn); }
+
+    .page-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .page-chip {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .page-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .preview-frame {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fafafa;
+      overflow: hidden;
+    }
+    .preview-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .preview-frame iframe {
+      display: block;
+      width: 100%;
+      height: 760px;
+      border: none;
+    }
+    .qa-section { margin-bottom: 16px; }
+    .qa-section h3 {
+      margin: 0 0 8px;
+      font-size: 13.5px;
+      color: #344054;
+    }
+    .qa-item {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .qa-item.amber { background: var(--warn-soft); border-color: #fcd34d; }
+    .qa-item.blue { background: var(--accent-soft); border-color: #bfdbfe; }
+    .qa-meta {
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .empty-state {
+      text-align: center;
+      padding: 72px 24px;
+      color: var(--muted);
+    }
+    .empty-state h2 { margin: 0 0 8px; font-size: 17px; color: var(--ink); }
+    .history-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-top: 8px;
+      cursor: pointer;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+    .history-item.active { border-color: var(--accent); background: var(--accent-soft); }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot-completed { background: var(--ok); }
+    .dot-running, .dot-queued { background: var(--accent); }
+    .dot-failed { background: var(--err); }
+    .error-banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--err-soft);
+      border: 1px solid #fecaca;
+      color: var(--err);
+      font-size: 13px;
+      margin-top: 12px;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">FC</div>
+      <div>
+        <h1>FullCR 泛 OCR 矢量文档工作台</h1>
+        <span>书页照片 / 扫描试卷 → 高保真可选中矢量 PDF</span>
+      </div>
+    </div>
+    <div id="envBadge" class="env-badge">loading…</div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Control Column -->
+    <section>
+      <div class="card">
+        <div class="card-title">
+          <span>1. 选择本地文档</span>
+          <button id="clearFilesBtn" class="btn btn-sm hidden" type="button">清空</button>
+        </div>
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <strong>点击选择或拖拽文件到此处</strong>
+          <small>支持 JPG / PNG / WEBP / TIFF（单张或多张）或扫描 PDF</small>
+          <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.bmp,.tif,.tiff,.webp,.pdf" class="hidden" />
+        </div>
+        <ul id="fileList" class="file-list"></ul>
+
+        <div class="field">
+          <label for="pagesInput">页码范围（PDF 或批量图片可选）</label>
+          <input id="pagesInput" type="text" placeholder="例如：1-3, 5（留空处理全部页）" />
+        </div>
+
+        <div class="field">
+          <label>处理模式</label>
+          <div class="segmented">
+            <button id="modeOfflineBtn" type="button" class="active">纯本地离线</button>
+            <button id="modeOnlineBtn" type="button">在线 Flash 增强</button>
+          </div>
+          <div class="hint" id="modeHint">本地 GPU 展平 + MinerU 解析 + L2 矢量图，零 API 消耗。</div>
+        </div>
+
+        <div id="onlineBox" class="online-box hidden">
+          <div class="field" style="margin-top:0">
+            <label for="apiBaseInput">Flash API Base URL</label>
+            <input id="apiBaseInput" type="text" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="field">
+            <label for="apiModelInput">模型名称</label>
+            <input id="apiModelInput" type="text" placeholder="deepseek-flash 或 gemini-2.5-flash" />
+          </div>
+          <div class="field">
+            <label for="apiKeyInput">API Key <span id="envKeyNote" style="font-weight:400;color:var(--ok)"></span></label>
+            <input id="apiKeyInput" type="password" placeholder="仅存于当前会话内存，不写入磁盘" autocomplete="off" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="dewarpCheck" type="checkbox" checked />
+          <span>启用曲面展平（UVDoc GPU；扫描平整试卷也可保持开启）</span>
+        </label>
+
+        <div id="formError" class="error-banner hidden"></div>
+        <button id="startBtn" class="btn btn-primary" type="button" disabled>开始矢量重建</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>2. 最近任务</span>
+        </div>
+        <div id="historyList" style="font-size:12.5px;color:var(--muted)">暂无处理任务</div>
+      </div>
+    </section>
+
+    <!-- Right Preview & Export Studio -->
+    <section class="card">
+      <div id="emptyState" class="empty-state">
+        <h2>选择左侧文件开始处理</h2>
+        <p>FullCR 会自动去除书脊曲变、背透与灰水印，分离文本/公式/表格与电路/物理图示，输出可缩放、可选中的纯矢量 PDF 及非打印内容批注。</p>
+      </div>
+
+      <div id="workspace" class="hidden">
+        <div id="progressWrap" class="progress-wrap">
+          <div class="progress-head">
+            <span id="progressMsg">准备中…</span>
+            <span id="progressMeta">0%</span>
+          </div>
+          <div class="bar-track"><div id="progressBar" class="bar-fill"></div></div>
+          <div id="progressLogs" class="log-box"></div>
+        </div>
+
+        <div id="jobError" class="error-banner hidden"></div>
+
+        <div id="resultArea" class="hidden">
+          <div class="toolbar">
+            <div class="tabs">
+              <button class="tab-btn active" data-tab="diff" type="button">左右视觉对照</button>
+              <button class="tab-btn" data-tab="pdf" type="button">成品 PDF 预览</button>
+              <button class="tab-btn" data-tab="qa" type="button">QA 批注与修复审计</button>
+            </div>
+            <div class="actions">
+              <a id="downloadPdfBtn" class="btn" href="#" download>导出矢量 PDF</a>
+              <a id="downloadZipBtn" class="btn" href="#" download>导出完整归档 (.zip)</a>
+            </div>
+          </div>
+
+          <div id="metricsRow" class="metrics"></div>
+          <div id="pageNav" class="page-nav"></div>
+
+          <div id="tabDiff" class="preview-frame">
+            <img id="diffImg" alt="左右视觉对照图" />
+          </div>
+
+          <div id="tabPdf" class="preview-frame hidden">
+            <iframe id="pdfFrame" title="重建矢量 PDF 预览"></iframe>
+          </div>
+
+          <div id="tabQa" class="hidden">
+            <div id="qaContainer"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      files: [],
+      mode: "offline",
+      activeJobId: null,
+      activePage: 1,
+      activeTab: "diff",
+      pollTimer: null,
+      config: {},
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function fmtSize(bytes) {
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / 1048576).toFixed(2) + " MB";
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function showFormError(msg) {
+      const el = $("formError");
+      if (!msg) { el.classList.add("hidden"); el.textContent = ""; return; }
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+
+    function setMode(mode) {
+      state.mode = mode;
+      $("modeOfflineBtn").classList.toggle("active", mode === "offline");
+      $("modeOnlineBtn").classList.toggle("active", mode === "online");
+      $("onlineBox").classList.toggle("hidden", mode !== "online");
+      $("modeHint").textContent = mode === "offline"
+        ? "本地 GPU 展平 + MinerU 解析 + L2 矢量图，零 API 消耗。"
+        : "本地 GPU 解析 + Flash 多模态 L3 电路/示意图矢量重建与内容 QA 批注。";
+    }
+
+    function renderFiles() {
+      const list = $("fileList");
+      list.innerHTML = "";
+      $("clearFilesBtn").classList.toggle("hidden", state.files.length === 0);
+      $("startBtn").disabled = state.files.length === 0;
+      state.files.forEach((f, idx) => {
+        const li = document.createElement("li");
+        li.className = "file-item";
+        li.innerHTML = `<span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+          <span class="file-size">${fmtSize(f.size)}</span>
+          <button class="btn btn-sm" type="button" data-rm="${idx}" style="padding:2px 6px">×</button>`;
+        list.appendChild(li);
+      });
+      list.querySelectorAll("button[data-rm]").forEach((btn) => {
+        btn.onclick = () => {
+          state.files.splice(Number(btn.dataset.rm), 1);
+          renderFiles();
+        };
+      });
+    }
+
+    function addFiles(fileList) {
+      showFormError("");
+      for (const f of fileList) {
+        state.files.push(f);
+      }
+      renderFiles();
+    }
+
+    const dz = $("dropzone");
+    dz.onclick = () => $("fileInput").click();
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
+    dz.ondragleave = () => dz.classList.remove("dragover");
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+    };
+    $("fileInput").onchange = (e) => {
+      if (e.target.files?.length) addFiles(e.target.files);
+      e.target.value = "";
+    };
+    $("clearFilesBtn").onclick = () => { state.files = []; renderFiles(); };
+    $("modeOfflineBtn").onclick = () => setMode("offline");
+    $("modeOnlineBtn").onclick = () => setMode("online");
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.onclick = () => {
+        state.activeTab = btn.dataset.tab;
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        $("tabDiff").classList.toggle("hidden", state.activeTab !== "diff");
+        $("tabPdf").classList.toggle("hidden", state.activeTab !== "pdf");
+        $("tabQa").classList.toggle("hidden", state.activeTab !== "qa");
+      };
+    });
+
+    async function loadConfig() {
+      const resp = await fetch("/api/config");
+      const cfg = await resp.json();
+      state.config = cfg;
+      $("envBadge").textContent = `v${cfg.version} · ${cfg.device} · ${cfg.mineru_backend}`;
+      $("apiBaseInput").value = cfg.flash_base_url || "";
+      $("apiModelInput").value = cfg.flash_model || "";
+      if (cfg.has_env_api_key) {
+        $("envKeyNote").textContent = "（已检测到服务端环境变量 Key，可留空）";
+      }
+      setMode(cfg.has_env_api_key && !cfg.offline ? "online" : "offline");
+    }
+
+    async function loadHistory() {
+      const resp = await fetch("/api/jobs");
+      const items = await resp.json();
+      const box = $("historyList");
+      if (!items.length) {
+        box.textContent = "暂无处理任务";
+        return;
+      }
+      box.innerHTML = "";
+      items.forEach((job) => {
+        const div = document.createElement("div");
+        div.className = "history-item" + (job.job_id === state.activeJobId ? " active" : "");
+        const title = job.input_names.length > 1
+          ? `${job.input_names[0]} 等 ${job.input_names.length} 个文件`
+          : (job.input_names[0] || job.job_id);
+        div.innerHTML = `
+          <span class="status-dot dot-${escapeHtml(job.status)}"></span>
+          <span class="file-name" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          <span class="file-size">${job.mode === "online" ? "Flash" : "本地"} · ${job.elapsed_sec}s</span>
+          <button class="btn btn-sm btn-danger" type="button" data-del="${job.job_id}" style="padding:2px 6px">删</button>
+        `;
+        div.onclick = (e) => {
+          if (e.target.dataset.del) return;
+          selectJob(job.job_id);
+        };
+        div.querySelector("button[data-del]").onclick = async (e) => {
+          e.stopPropagation();
+          await fetch(`/api/jobs/${job.job_id}`, { method: "DELETE" });
+          if (state.activeJobId === job.job_id) {
+            state.activeJobId = null;
+            $("workspace").classList.add("hidden");
+            $("emptyState").classList.remove("hidden");
+          }
+          loadHistory();
+        };
+        box.appendChild(div);
+      });
+    }
+
+    async function renderPageDetail(job, pageNum) {
+      state.activePage = pageNum;
+      const pages = job.result?.pages || [];
+      const pageInfo = pages.find((p) => p.page_num === pageNum) || pages[0];
+      if (!pageInfo) return;
+
+      document.querySelectorAll(".page-chip").forEach((el) => {
+        el.classList.toggle("active", Number(el.dataset.pg) === pageInfo.page_num);
+      });
+
+      if (pageInfo.diff_url) {
+        $("diffImg").src = `${pageInfo.diff_url}?t=${Date.now()}`;
+      }
+
+      const qaResp = await fetch(pageInfo.qa_url);
+      const qaData = await qaResp.json();
+      const container = $("qaContainer");
+      const contentAnnots = qaData.qa_annotations?.content_annotations || [];
+      const readerNotes = qaData.qa_annotations?.reader_notes || [];
+      const audit = (qaData.audit || []).filter((a) => a.status === "applied");
+
+      let html = "";
+      html += `<div class="qa-section"><h3>内容批注（FullCR QA · ${contentAnnots.length} 条）</h3>`;
+      if (!contentAnnots.length) {
+        html += `<div class="qa-item">本页无实质性内容批注。</div>`;
+      } else {
+        contentAnnots.forEach((a) => {
+          html += `<div class="qa-item amber"><div class="qa-meta">${escapeHtml(a.category)} · ${escapeHtml(a.target_block_id)}</div>${escapeHtml(a.note)}</div>`;
+        });
+      }
+      html += `</div>`;
+
+      html += `<div class="qa-section"><h3>独立手写笔记（Reader Note · ${readerNotes.length} 条）</h3>`;
+      if (!readerNotes.length) {
+        html += `<div class="qa-item">未检测到页边独立手写笔记。</div>`;
+      } else {
+        readerNotes.forEach((n) => {
+          html += `<div class="qa-item blue"><div class="qa-meta">${escapeHtml(n.side)} · ${escapeHtml(n.nearest_block_id)}</div>${escapeHtml(n.transcribed_note)}</div>`;
+        });
+      }
+      html += `</div>`;
+
+      html += `<div class="qa-section"><h3>纯印刷 OCR 自动修复审计（${audit.length} 项）</h3>`;
+      if (!audit.length) {
+        html += `<div class="qa-item">本页未触发自动 OCR 补丁（离线模式或无需修正）。</div>`;
+      } else {
+        audit.forEach((e) => {
+          html += `<div class="qa-item"><div class="qa-meta">${escapeHtml(e.block_id)} · ${escapeHtml(e.field)} · ${escapeHtml(e.visual_evidence)}</div>
+            <div style="font-family:var(--font-mono);font-size:12px;color:#b91c1c;word-break:break-all">- ${escapeHtml(e.old_value)}</div>
+            <div style="font-family:var(--font-mono);font-size:12px;color:#15803d;word-break:break-all">+ ${escapeHtml(e.new_value)}</div>
+          </div>`;
+        });
+      }
+      html += `</div>`;
+      container.innerHTML = html;
+    }
+
+    function renderJob(job) {
+      $("emptyState").classList.add("hidden");
+      $("workspace").classList.remove("hidden");
+
+      const pct = job.progress?.percent ?? 0;
+      $("progressMsg").textContent = job.progress?.message || job.status;
+      $("progressMeta").textContent = `${pct}% · ${job.elapsed_sec}s`;
+      const bar = $("progressBar");
+      bar.style.width = pct + "%";
+      bar.className = "bar-fill" + (job.status === "completed" ? " ok" : job.status === "failed" ? " err" : "");
+      $("progressLogs").textContent = (job.logs || []).join("\n");
+
+      if (job.status === "failed") {
+        $("jobError").textContent = "处理失败：" + (job.error || "未知错误");
+        $("jobError").classList.remove("hidden");
+        $("resultArea").classList.add("hidden");
+        return;
+      }
+      $("jobError").classList.add("hidden");
+
+      if (job.status === "completed" && job.result) {
+        $("resultArea").classList.remove("hidden");
+        $("downloadPdfBtn").href = job.result.download_url;
+        $("downloadZipBtn").href = job.result.zip_url;
+        const pdfFrame = $("pdfFrame");
+        const targetPdfSrc = `${job.result.pdf_url}#view=FitH`;
+        if (!pdfFrame.dataset.loadedJob || pdfFrame.dataset.loadedJob !== job.job_id) {
+          pdfFrame.src = targetPdfSrc;
+          pdfFrame.dataset.loadedJob = job.job_id;
+        }
+
+        const r = job.result;
+        $("metricsRow").innerHTML = `
+          <span class="pill ok">输出 ${r.page_count} 页矢量 PDF</span>
+          <span class="pill">矢量路径 ${r.total_drawings}</span>
+          <span class="pill">OCR 自动修复 ${r.total_patches}</span>
+          <span class="pill ${r.total_qa ? "warn" : ""}">内容批注 ${r.total_qa}</span>
+          <span class="pill">手写笔记 ${r.total_reader_notes}</span>
+        `;
+
+        const nav = $("pageNav");
+        nav.innerHTML = "";
+        if (r.pages.length > 1) {
+          r.pages.forEach((p) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "page-chip" + (p.page_num === state.activePage ? " active" : "");
+            btn.dataset.pg = p.page_num;
+            btn.textContent = `第 ${p.page_num} 页 (${p.width_pt}×${p.height_pt}pt)`;
+            btn.onclick = () => renderPageDetail(job, p.page_num);
+            nav.appendChild(btn);
+          });
+        }
+        renderPageDetail(job, Math.min(state.activePage, r.pages.length || 1));
+      } else {
+        $("resultArea").classList.add("hidden");
+      }
+    }
+
+    async function selectJob(jobId) {
+      state.activeJobId = jobId;
+      state.activePage = 1;
+      if (state.pollTimer) clearInterval(state.pollTimer);
+
+      const poll = async () => {
+        const resp = await fetch(`/api/jobs/${jobId}`);
+        if (!resp.ok) return;
+        const job = await resp.json();
+        renderJob(job);
+        loadHistory();
+        if (job.status === "completed" || job.status === "failed") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          $("startBtn").disabled = state.files.length === 0;
+        }
+      };
+      await poll();
+      state.pollTimer = setInterval(poll, 1200);
+    }
+
+    $("startBtn").onclick = async () => {
+      if (!state.files.length) return;
+      showFormError("");
+      $("startBtn").disabled = true;
+
+      const fd = new FormData();
+      state.files.forEach((f) => fd.append("files", f));
+      fd.append("mode", state.mode);
+      fd.append("pages", $("pagesInput").value.trim());
+      fd.append("use_neural_dewarp", $("dewarpCheck").checked ? "true" : "false");
+      if (state.mode === "online") {
+        fd.append("flash_base_url", $("apiBaseInput").value.trim());
+        fd.append("flash_model", $("apiModelInput").value.trim());
+        fd.append("flash_api_key", $("apiKeyInput").value.trim());
+      }
+
+      try {
+        const resp = await fetch("/api/jobs", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showFormError(data.detail || "任务提交失败");
+          $("startBtn").disabled = false;
+          return;
+        }
+        await selectJob(data.job_id);
+      } catch (err) {
+        showFormError("网络错误：" + err.message);
+        $("startBtn").disabled = false;
+      }
+    };
+
+    loadConfig().then(loadHistory);
+  </script>
+</body>
+</html>
