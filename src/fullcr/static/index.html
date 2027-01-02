@@ -622,6 +622,12 @@
 
     const dz = $("dropzone");
     dz.onclick = () => $("fileInput").click();
+    dz.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        $("fileInput").click();
+      }
+    };
     dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
     dz.ondragleave = () => dz.classList.remove("dragover");
     dz.ondrop = (e) => {
@@ -687,8 +693,14 @@
         };
         div.querySelector("button[data-del]").onclick = async (e) => {
           e.stopPropagation();
-          await fetch(`/api/jobs/${job.job_id}`, { method: "DELETE" });
+          const delResp = await fetch(`/api/jobs/${job.job_id}`, { method: "DELETE" });
+          if (!delResp.ok) {
+            const errData = await delResp.json().catch(() => ({}));
+            showFormError(errData.detail || "删除任务失败");
+            return;
+          }
           if (state.activeJobId === job.job_id) {
+            if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
             state.activeJobId = null;
             $("workspace").classList.add("hidden");
             $("emptyState").classList.remove("hidden");
@@ -710,7 +722,12 @@
       });
 
       if (pageInfo.diff_url) {
-        $("diffImg").src = `${pageInfo.diff_url}?t=${Date.now()}`;
+        const diffKey = `${job.job_id}:${pageInfo.page_num}`;
+        const imgEl = $("diffImg");
+        if (imgEl.dataset.loadedKey !== diffKey) {
+          imgEl.src = `${pageInfo.diff_url}?t=${Date.now()}`;
+          imgEl.dataset.loadedKey = diffKey;
+        }
       }
 
       const qaResp = await fetch(pageInfo.qa_url);
@@ -718,9 +735,25 @@
       const container = $("qaContainer");
       const contentAnnots = qaData.qa_annotations?.content_annotations || [];
       const readerNotes = qaData.qa_annotations?.reader_notes || [];
-      const audit = (qaData.audit || []).filter((a) => a.status === "applied");
+      const allAudit = qaData.audit || [];
+      const appliedAudit = allAudit.filter((a) => a.status === "applied");
+      const skippedAudit = allAudit.filter((a) => a.status !== "applied");
+      const figuresMap = qaData.figures || {};
+      const figureEntries = Object.values(figuresMap);
 
       let html = "";
+      html += `<div class="qa-section"><h3>插图矢量化路由（L3 / L2 · ${figureEntries.length} 项）</h3>`;
+      if (!figureEntries.length) {
+        html += `<div class="qa-item">本页未包含插图或伪代码块。</div>`;
+      } else {
+        figureEntries.forEach((f) => {
+          const isL3 = String(f.route || "").startsWith("L3");
+          const fallbackNote = f.fallback_reason ? ` · 回退原因：${escapeHtml(f.fallback_reason)}` : "";
+          html += `<div class="qa-item ${isL3 ? "blue" : ""}"><div class="qa-meta">${escapeHtml(f.block_id)} · ${escapeHtml(f.route)}${fallbackNote}</div></div>`;
+        });
+      }
+      html += `</div>`;
+
       html += `<div class="qa-section"><h3>内容批注（FullCR QA · ${contentAnnots.length} 条）</h3>`;
       if (!contentAnnots.length) {
         html += `<div class="qa-item">本页无实质性内容批注。</div>`;
@@ -741,16 +774,23 @@
       }
       html += `</div>`;
 
-      html += `<div class="qa-section"><h3>纯印刷 OCR 自动修复审计（${audit.length} 项）</h3>`;
-      if (!audit.length) {
+      html += `<div class="qa-section"><h3>纯印刷 OCR 自动修复审计（已应用 ${appliedAudit.length} 项）</h3>`;
+      if (!appliedAudit.length) {
         html += `<div class="qa-item">本页未触发自动 OCR 补丁（离线模式或无需修正）。</div>`;
       } else {
-        audit.forEach((e) => {
+        appliedAudit.forEach((e) => {
           html += `<div class="qa-item"><div class="qa-meta">${escapeHtml(e.block_id)} · ${escapeHtml(e.field)} · ${escapeHtml(e.visual_evidence)}</div>
             <div style="font-family:var(--font-mono);font-size:12px;color:#b91c1c;word-break:break-all">- ${escapeHtml(e.old_value)}</div>
             <div style="font-family:var(--font-mono);font-size:12px;color:#15803d;word-break:break-all">+ ${escapeHtml(e.new_value)}</div>
           </div>`;
         });
+      }
+      if (skippedAudit.length) {
+        html += `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted)">已跳过/拒绝的补丁记录（${skippedAudit.length} 项）</summary>`;
+        skippedAudit.forEach((e) => {
+          html += `<div class="qa-item" style="margin-top:6px"><div class="qa-meta">${escapeHtml(e.block_id || "-")} · ${escapeHtml(e.status)} · ${escapeHtml(e.visual_evidence || e.detail || "")}</div></div>`;
+        });
+        html += `</details>`;
       }
       html += `</div>`;
       container.innerHTML = html;
@@ -818,22 +858,44 @@
     async function selectJob(jobId) {
       state.activeJobId = jobId;
       state.activePage = 1;
-      if (state.pollTimer) clearInterval(state.pollTimer);
+      if (state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
 
-      const poll = async () => {
-        const resp = await fetch(`/api/jobs/${jobId}`);
-        if (!resp.ok) return;
-        const job = await resp.json();
-        renderJob(job);
-        loadHistory();
-        if (job.status === "completed" || job.status === "failed") {
+      const stopPolling = () => {
+        if (state.pollTimer) {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
-          $("startBtn").disabled = state.files.length === 0;
+        }
+        $("startBtn").disabled = state.files.length === 0;
+      };
+
+      const poll = async () => {
+        try {
+          const resp = await fetch(`/api/jobs/${jobId}`);
+          if (!resp.ok) {
+            stopPolling();
+            return false;
+          }
+          const job = await resp.json();
+          renderJob(job);
+          loadHistory();
+          if (job.status === "completed" || job.status === "failed") {
+            stopPolling();
+            return false;
+          }
+          return true;
+        } catch (_err) {
+          stopPolling();
+          return false;
         }
       };
-      await poll();
-      state.pollTimer = setInterval(poll, 1200);
+
+      const shouldContinue = await poll();
+      if (shouldContinue && state.activeJobId === jobId) {
+        state.pollTimer = setInterval(poll, 1200);
+      }
     }
 
     $("startBtn").onclick = async () => {

@@ -8,10 +8,12 @@ import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from urllib.parse import quote
 
 import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -20,7 +22,6 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fullcr import __version__
 from fullcr.config import FullCRConfig
 from fullcr.pipeline import _IMAGE_EXTS, run_pipeline
-
 
 _JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 _ALLOWED_EXTS = _IMAGE_EXTS | {".pdf"}
@@ -91,13 +92,84 @@ def _validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def _content_disposition_header(disposition: str, filename: str, ascii_fallback: str = "download") -> str:
+    """Build an RFC 5987 Content-Disposition header safe for non-ASCII (e.g. CJK) filenames."""
+    ascii_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._")
+    if not ascii_clean:
+        ascii_clean = ascii_fallback
+    elif "." not in ascii_clean and "." in filename:
+        ascii_clean = f"{ascii_clean}{Path(filename).suffix}"
+    encoded = quote(filename, safe="")
+    return f'{disposition}; filename="{ascii_clean}"; filename*=UTF-8\'\'{encoded}'
+
+
 def _load_json_safe(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return default
+
+
+def _save_job_meta(state: JobState) -> None:
+    if state.job_dir is None or not state.job_dir.exists():
+        return
+    meta_path = state.job_dir / "job_meta.json"
+    tmp_path = state.job_dir / "job_meta.json.tmp"
+    payload = state.to_public_dict()
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(meta_path)
+    except OSError:
+        return
+
+
+def _load_persisted_jobs(root_jobs: Path) -> list[JobState]:
+    loaded: list[JobState] = []
+    if not root_jobs.is_dir():
+        return loaded
+    for child in sorted(root_jobs.iterdir()):
+        if not child.is_dir() or not _JOB_ID_RE.match(child.name):
+            continue
+        meta_path = child / "job_meta.json"
+        raw = _load_json_safe(meta_path, None)
+        if not isinstance(raw, dict):
+            continue
+        status = str(raw.get("status", "failed"))
+        error = raw.get("error")
+        if status in {"queued", "running"}:
+            status = "failed"
+            error = error or "任务因服务重启中断，请重新提交。"
+        out_pdf = child / "output.pdf"
+        work_dir = child / "work"
+        result = raw.get("result")
+        if status == "completed" and not out_pdf.exists():
+            status = "failed"
+            error = "输出 PDF 文件已丢失。"
+            result = None
+        loaded.append(
+            JobState(
+                job_id=child.name,
+                status=status,
+                created_at=str(raw.get("created_at", "")),
+                elapsed_sec=float(raw.get("elapsed_sec", 0.0) or 0.0),
+                input_names=list(raw.get("input_names") or []),
+                mode=str(raw.get("mode", "offline")),
+                pages_spec=str(raw.get("pages_spec", "")),
+                use_neural_dewarp=bool(raw.get("use_neural_dewarp", True)),
+                progress=dict(raw.get("progress") or {"stage": status, "page": 0, "total_pages": 0, "message": status, "percent": 100 if status == "completed" else 0}),
+                logs=list(raw.get("logs") or []),
+                error=str(error) if error is not None else None,
+                result=result if isinstance(result, dict) else None,
+                job_dir=child.resolve(),
+                output_pdf=out_pdf.resolve(),
+                workdir=work_dir.resolve(),
+                output_filename=str(raw.get("output_filename") or "fullcr_output.pdf"),
+            )
+        )
+    loaded.sort(key=lambda s: s.created_at)
+    return loaded
 
 
 def _build_job_result(job_id: str, output_pdf: Path, workdir: Path) -> dict[str, Any]:
@@ -156,6 +228,8 @@ def _build_job_result(job_id: str, output_pdf: Path, workdir: Path) -> dict[str,
 def create_app(
     jobs_dir: Path | None = None,
     runner_fn: Callable[..., Path] | None = None,
+    max_upload_bytes: int = 200 * 1024 * 1024,
+    max_concurrent_jobs: int = 1,
 ) -> FastAPI:
     """Build the local FullCR FastAPI web application."""
     root_jobs = (jobs_dir or Path("./out/webui_jobs")).resolve()
@@ -165,8 +239,12 @@ def create_app(
 
     app = FastAPI(title="FullCR Local Studio", version=__version__)
     lock = threading.Lock()
+    exec_semaphore = threading.Semaphore(max(1, max_concurrent_jobs))
     jobs: dict[str, JobState] = {}
     job_order: list[str] = []
+    for persisted in _load_persisted_jobs(root_jobs):
+        jobs[persisted.job_id] = persisted
+        job_order.append(persisted.job_id)
 
     def _get_job(job_id: str) -> JobState:
         _validate_job_id(job_id)
@@ -221,8 +299,9 @@ def create_app(
         if normalized_mode not in {"offline", "online"}:
             raise HTTPException(status_code=400, detail="mode 必须为 offline 或 online。")
 
-        # Validate extensions before saving
+        # Validate extensions and stream-read with upload size cap before saving
         prepared_files: list[tuple[str, bytes]] = []
+        chunk_size = 1024 * 1024
         for idx, uf in enumerate(files):
             safe_name = _safe_filename(uf.filename or f"upload_{idx + 1}.png", f"upload_{idx + 1}.png")
             suffix = Path(safe_name).suffix.lower()
@@ -231,7 +310,20 @@ def create_app(
                     status_code=400,
                     detail=f"不支持的文件格式 {suffix or '(无扩展名)'}，仅支持 JPG/PNG/WEBP/BMP/TIFF 或 PDF。",
                 )
-            content = await uf.read()
+            chunks: list[bytes] = []
+            total_bytes = 0
+            while True:
+                chunk = await uf.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件过大：{safe_name} 超过上限 {max_upload_bytes // (1024 * 1024) or 1} MB。",
+                    )
+                chunks.append(chunk)
+            content = b"".join(chunks)
             if not content:
                 raise HTTPException(status_code=400, detail=f"文件为空：{safe_name}")
             prepared_files.append((safe_name, content))
@@ -275,7 +367,7 @@ def create_app(
         state = JobState(
             job_id=job_id,
             status="queued",
-            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
             input_names=[n for n, _ in prepared_files],
             mode=normalized_mode,
             pages_spec=pages.strip(),
@@ -288,67 +380,72 @@ def create_app(
         with lock:
             jobs[job_id] = state
             job_order.append(job_id)
+            _save_job_meta(state)
 
         def _worker() -> None:
-            with lock:
-                state.status = "running"
-                state.started_monotonic = time.monotonic()
-                state.logs.append("任务已启动")
+            with exec_semaphore:
+                with lock:
+                    state.status = "running"
+                    state.started_monotonic = time.monotonic()
+                    state.logs.append("任务已启动")
+                    _save_job_meta(state)
 
-            def _on_progress(ev: dict[str, Any]) -> None:
-                stage = str(ev.get("stage", "running"))
-                page = int(ev.get("page", 0) or 0)
-                total = max(1, int(ev.get("total_pages", 1) or 1))
-                msg = str(ev.get("message", ""))
-                base_w = _STAGE_WEIGHTS.get(stage, 0.5)
-                # Blend per-page progress smoothly inside stage ranges
-                if stage in {"stage1", "stage2"}:
-                    pct = int(min(45, (0.05 + 0.40 * ((page - 1 + (0.5 if stage == "stage1" else 1.0)) / total)) * 100))
-                elif stage in {"stage3_4", "stage5", "stage6"}:
-                    sub = {"stage3_4": 0.45, "stage5": 0.80, "stage6": 0.96}[stage]
-                    pct = int(min(98, (0.45 + 0.53 * ((page - 1 + sub) / total)) * 100))
-                else:
-                    pct = int(base_w * 100)
-                with lock:
-                    state.progress = {
-                        "stage": stage,
-                        "page": page,
-                        "total_pages": total,
-                        "message": msg,
-                        "percent": max(state.progress.get("percent", 0), pct),
-                    }
-                    if msg:
-                        state.logs.append(msg)
+                def _on_progress(ev: dict[str, Any]) -> None:
+                    stage = str(ev.get("stage", "running"))
+                    page = int(ev.get("page", 0) or 0)
+                    total = max(1, int(ev.get("total_pages", 1) or 1))
+                    msg = str(ev.get("message", ""))
+                    base_w = _STAGE_WEIGHTS.get(stage, 0.5)
+                    # Blend per-page progress smoothly inside stage ranges
+                    if stage in {"stage1", "stage2"}:
+                        pct = int(min(45, (0.05 + 0.40 * ((page - 1 + (0.5 if stage == "stage1" else 1.0)) / total)) * 100))
+                    elif stage in {"stage3_4", "stage5", "stage6"}:
+                        sub = {"stage3_4": 0.45, "stage5": 0.80, "stage6": 0.96}[stage]
+                        pct = int(min(98, (0.45 + 0.53 * ((page - 1 + sub) / total)) * 100))
+                    else:
+                        pct = int(base_w * 100)
+                    with lock:
+                        state.progress = {
+                            "stage": stage,
+                            "page": page,
+                            "total_pages": total,
+                            "message": msg,
+                            "percent": max(state.progress.get("percent", 0), pct),
+                        }
+                        if msg:
+                            state.logs.append(msg)
 
-            try:
-                active_runner(
-                    input_path=input_target,
-                    output_pdf=out_pdf,
-                    config=cfg,
-                    workdir=work_dir,
-                    keep_workdir=True,
-                    pages=pages.strip() or None,
-                    progress_cb=_on_progress,
-                    use_neural_dewarp=use_neural_dewarp,
-                )
-                result_summary = _build_job_result(job_id, out_pdf, work_dir)
-                with lock:
-                    state.status = "completed"
-                    state.elapsed_sec = round(time.monotonic() - state.started_monotonic, 1)
-                    state.progress = {
-                        "stage": "done",
-                        "page": result_summary["page_count"],
-                        "total_pages": result_summary["page_count"],
-                        "message": "转换完成，可预览与导出矢量 PDF",
-                        "percent": 100,
-                    }
-                    state.result = result_summary
-            except Exception as exc:
-                with lock:
-                    state.status = "failed"
-                    state.elapsed_sec = round(time.monotonic() - state.started_monotonic, 1)
-                    state.error = str(exc)
-                    state.logs.append(f"错误：{exc}")
+                try:
+                    active_runner(
+                        input_path=input_target,
+                        output_pdf=out_pdf,
+                        config=cfg,
+                        workdir=work_dir,
+                        keep_workdir=True,
+                        pages=pages.strip() or None,
+                        progress_cb=_on_progress,
+                        use_neural_dewarp=use_neural_dewarp,
+                    )
+                    result_summary = _build_job_result(job_id, out_pdf, work_dir)
+                    with lock:
+                        state.status = "completed"
+                        state.elapsed_sec = round(time.monotonic() - state.started_monotonic, 1)
+                        state.progress = {
+                            "stage": "done",
+                            "page": result_summary["page_count"],
+                            "total_pages": result_summary["page_count"],
+                            "message": "转换完成，可预览与导出矢量 PDF",
+                            "percent": 100,
+                        }
+                        state.result = result_summary
+                        _save_job_meta(state)
+                except Exception as exc:  # noqa: BLE001 - capture any pipeline failure into job status
+                    with lock:
+                        state.status = "failed"
+                        state.elapsed_sec = round(time.monotonic() - state.started_monotonic, 1)
+                        state.error = str(exc)
+                        state.logs.append(f"错误：{exc}")
+                        _save_job_meta(state)
 
         threading.Thread(target=_worker, name=f"fullcr-job-{job_id}", daemon=True).start()
         return JSONResponse(state.to_public_dict())
@@ -420,13 +517,22 @@ def create_app(
         return StreamingResponse(
             buf,
             media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+            headers={
+                "Content-Disposition": _content_disposition_header(
+                    "attachment", zip_name, ascii_fallback="fullcr_bundle.zip"
+                )
+            },
         )
 
     @app.delete("/api/jobs/{job_id}")
     def delete_job(job_id: str) -> dict[str, str]:
-        st = _get_job(job_id)
+        _validate_job_id(job_id)
         with lock:
+            st = jobs.get(job_id)
+            if st is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            if st.status in {"queued", "running"}:
+                raise HTTPException(status_code=409, detail="任务正在排队或运行中，暂不可删除。")
             jobs.pop(job_id, None)
             if job_id in job_order:
                 job_order.remove(job_id)

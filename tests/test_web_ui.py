@@ -148,3 +148,153 @@ def test_web_ui_upload_progress_preview_and_export_pdf_and_zip(tmp_path: Path) -
     r_del = client.delete(f"/api/jobs/{job_id}")
     assert r_del.status_code == 200
     assert client.get(f"/api/jobs/{job_id}").status_code == 404
+
+
+def _simple_fake_runner(
+    input_path: Path,
+    output_pdf: Path,
+    config: Any,
+    workdir: Path | None = None,
+    **kwargs: Any,
+) -> Path:
+    assert workdir is not None
+    p1 = workdir / "page_001"
+    p1.mkdir(parents=True, exist_ok=True)
+    doc = pymupdf.open()
+    pg = doc.new_page(width=524, height=720)
+    pg.insert_text(pymupdf.Point(50, 80), "Vector PDF")
+    doc.save(output_pdf)
+    doc.close()
+    (p1 / "diff_preview.png").write_bytes(_make_png_bytes(400, 300))
+    (p1 / "audit.json").write_text("[]", encoding="utf-8")
+    (p1 / "qa_annotations.json").write_text("{}", encoding="utf-8")
+    (p1 / "figures_resolved.json").write_text("{}", encoding="utf-8")
+    (p1 / "page.typ").write_text("// typ\n", encoding="utf-8")
+    return output_pdf
+
+
+def _wait_job(client: TestClient, job_id: str) -> dict[str, Any]:
+    for _ in range(100):
+        st = client.get(f"/api/jobs/{job_id}").json()
+        if st["status"] in {"completed", "failed"}:
+            return st
+        time.sleep(0.03)
+    raise AssertionError(f"Job {job_id} did not finish in time")
+
+
+def test_web_ui_chinese_filename_export_zip_and_pdf_headers(tmp_path: Path) -> None:
+    """Chinese upload filenames must not crash export-zip or pdf downloads with latin-1 UnicodeEncodeError."""
+    from fullcr.web import create_app
+
+    app = create_app(jobs_dir=tmp_path / "jobs_zh", runner_fn=_simple_fake_runner)
+    client = TestClient(app)
+
+    r_create = client.post(
+        "/api/jobs",
+        files=[("files", ("大学物理期末_第71页.png", _make_png_bytes(), "image/png"))],
+        data={"mode": "offline"},
+    )
+    assert r_create.status_code == 200
+    job_id = r_create.json()["job_id"]
+    st = _wait_job(client, job_id)
+    assert st["status"] == "completed"
+
+    r_zip = client.get(f"/api/jobs/{job_id}/export-zip")
+    assert r_zip.status_code == 200
+    assert "UTF-8''" in r_zip.headers.get("content-disposition", "")
+    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+        assert any(n.endswith(".pdf") for n in zf.namelist())
+
+    r_pdf = client.get(f"/api/jobs/{job_id}/pdf?download=1")
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF")
+
+
+def test_web_ui_serializes_concurrent_jobs_and_blocks_deleting_running_job(tmp_path: Path) -> None:
+    """Web UI must serialize GPU pipeline executions (max_active == 1) and return 409 when deleting a running job."""
+    import threading
+
+    from fullcr.web import create_app
+
+    gate = threading.Event()
+    started = threading.Event()
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_runner(
+        input_path: Path,
+        output_pdf: Path,
+        config: Any,
+        workdir: Path | None = None,
+        **kwargs: Any,
+    ) -> Path:
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        started.set()
+        gate.wait(timeout=5.0)
+        try:
+            return _simple_fake_runner(input_path, output_pdf, config, workdir=workdir, **kwargs)
+        finally:
+            with state_lock:
+                active -= 1
+
+    app = create_app(jobs_dir=tmp_path / "jobs_serial", runner_fn=slow_runner)
+    client = TestClient(app)
+
+    r1 = client.post("/api/jobs", files=[("files", ("a.png", _make_png_bytes(), "image/png"))], data={"mode": "offline"})
+    r2 = client.post("/api/jobs", files=[("files", ("b.png", _make_png_bytes(), "image/png"))], data={"mode": "offline"})
+    jid1, jid2 = r1.json()["job_id"], r2.json()["job_id"]
+
+    assert started.wait(timeout=2.0)
+    # Deleting an active/running job must be rejected with 409 Conflict
+    r_del_running = client.delete(f"/api/jobs/{jid1}")
+    assert r_del_running.status_code == 409
+
+    gate.set()
+    assert _wait_job(client, jid1)["status"] == "completed"
+    assert _wait_job(client, jid2)["status"] == "completed"
+    assert max_active == 1
+
+
+def test_web_ui_persists_completed_jobs_across_server_restart(tmp_path: Path) -> None:
+    """Completed jobs saved to jobs_dir must reload cleanly when create_app() starts a new server instance."""
+    from fullcr.web import create_app
+
+    jobs_root = tmp_path / "jobs_persist"
+    app1 = create_app(jobs_dir=jobs_root, runner_fn=_simple_fake_runner)
+    c1 = TestClient(app1)
+    r = c1.post("/api/jobs", files=[("files", ("persisted.png", _make_png_bytes(), "image/png"))], data={"mode": "offline"})
+    job_id = r.json()["job_id"]
+    assert _wait_job(c1, job_id)["status"] == "completed"
+
+    # Simulate server restart with a fresh FastAPI instance on the same jobs_dir
+    app2 = create_app(jobs_dir=jobs_root, runner_fn=_simple_fake_runner)
+    c2 = TestClient(app2)
+    listed = c2.get("/api/jobs").json()
+    assert any(j["job_id"] == job_id and j["status"] == "completed" for j in listed)
+    r_pdf = c2.get(f"/api/jobs/{job_id}/pdf")
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF")
+
+
+def test_web_ui_enforces_upload_size_limit_and_frontend_exposes_figure_routing_audit(tmp_path: Path) -> None:
+    """Oversized uploads return 413; frontend HTML renders figure routing & avoids post-completion polling leak."""
+    from fullcr.web import create_app
+
+    app = create_app(jobs_dir=tmp_path / "jobs_lim", runner_fn=_simple_fake_runner, max_upload_bytes=1024)
+    client = TestClient(app)
+    r_big = client.post(
+        "/api/jobs",
+        files=[("files", ("huge.png", b"\x89PNG" + b"0" * 2048, "image/png"))],
+        data={"mode": "offline"},
+    )
+    assert r_big.status_code == 413
+
+    html = client.get("/").text
+    assert "figures" in html
+    assert "插图矢量化路由" in html
+    assert "已跳过/拒绝" in html
+
