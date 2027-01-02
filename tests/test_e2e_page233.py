@@ -12,7 +12,6 @@ from fullcr.schema import Block, FigureLabel, PageIR, PageMeta
 from fullcr.stages.s1_restore import run_stage1
 from fullcr.stages.s2_parse import ParserBackend
 
-
 # Faithful vector SVG for Fig 17-9 (transmission line terminated by load impedance Z_2)
 FIG_17_9_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="260" height="150" viewBox="0 0 260 150">
   <line x1="15" y1="40" x2="55" y2="40" stroke="#000" stroke-width="1.4" stroke-dasharray="5,4"/>
@@ -302,6 +301,7 @@ def test_milestone1_page_233_real_stage1_and_golden_reconstruction(
 def test_milestone1_page_233_real_gpu_acceptance(sample_page233_path: Path, tmp_path: Path) -> None:
     """Live RTX 5060 GPU acceptance on samples/page_233.jpg (requires mineru installed)."""
     import importlib.util
+
     import torch
 
     if importlib.util.find_spec("mineru") is None:

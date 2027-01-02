@@ -45,7 +45,7 @@ class FullCRConfig:
     device: str = "cuda"
     model_cache_dir: Path = field(default_factory=default_model_cache_dir)
     uvdoc_model_id: str = "PaddlePaddle/UVDoc_safetensors"
-    mineru_backend: str = "vlm-transformers"
+    mineru_backend: str = "standard"
     typst_bin: str = "typst"
     max_l3_retries: int = 2
     max_boxfit_retries: int = 2
@@ -54,7 +54,7 @@ class FullCRConfig:
     pdf_dpi: int = 300
 
     @classmethod
-    def from_env(cls, **overrides: Any) -> "FullCRConfig":
+    def from_env(cls, **overrides: Any) -> FullCRConfig:
         _load_local_dotenv()
         api_key = os.getenv("FULLCR_FLASH_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
         model = os.getenv("FULLCR_FLASH_MODEL", "gemini-2.5-flash")
@@ -65,7 +65,7 @@ class FullCRConfig:
         cache_dir = default_model_cache_dir()
         offline_env = os.getenv("FULLCR_OFFLINE", "").lower() in {"1", "true", "yes"}
         device = os.getenv("FULLCR_DEVICE", "cuda")
-        mineru_backend = os.getenv("FULLCR_MINERU_BACKEND", "vlm-transformers")
+        mineru_backend = os.getenv("FULLCR_MINERU_BACKEND", "standard")
         typst_bin = os.getenv("FULLCR_TYPST_BIN", "typst")
 
         data: dict[str, Any] = {

@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -19,6 +20,8 @@ from fullcr.schema import (
 
 
 def test_config_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FULLCR_MINERU_BACKEND", raising=False)
     monkeypatch.setenv("FULLCR_FLASH_API_KEY", "test-key-123")
     monkeypatch.setenv("FULLCR_FLASH_MODEL", "gemini-2.5-flash")
     monkeypatch.setenv("FULLCR_FLASH_BASE_URL", "https://example.invalid/v1")
@@ -28,6 +31,8 @@ def test_config_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert cfg.flash_api_key == "test-key-123"
     assert cfg.flash_model == "gemini-2.5-flash"
     assert cfg.flash_base_url == "https://example.invalid/v1"
+    assert cfg.mineru_backend == "standard"
+    assert FullCRConfig().mineru_backend == "standard"
     assert cfg.offline is False
     assert cfg.max_l3_retries == 2
     assert cfg.max_boxfit_retries == 2

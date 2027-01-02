@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 import typer
 
 from fullcr import __version__
 from fullcr.config import FullCRConfig
 from fullcr.pipeline import run_pipeline
-
 
 app = typer.Typer(
     name="fullcr",
@@ -32,17 +30,17 @@ def version_cmd() -> None:
 def run_cmd(
     input_path: Path = typer.Argument(..., exists=True, help="Input page image, image folder, or scanned PDF."),
     output: Path = typer.Option(..., "-o", "--output", help="Destination vector PDF file path."),
-    offline: Optional[bool] = typer.Option(
+    offline: bool | None = typer.Option(
         None,
         "--offline/--online",
         help="Run strictly offline (L3 degrades to L2, skips Flash QA). Defaults to FULLCR_OFFLINE env.",
     ),
-    workdir: Optional[Path] = typer.Option(None, "--workdir", help="Directory for stage artifacts and cache."),
+    workdir: Path | None = typer.Option(None, "--workdir", help="Directory for stage artifacts and cache."),
     resume: bool = typer.Option(False, "--resume", help="Reuse cached Stage 1/2 outputs in workdir."),
     keep_workdir: bool = typer.Option(True, "--keep-workdir/--clean-workdir", help="Retain intermediate artifacts."),
     no_dewarp: bool = typer.Option(False, "--no-dewarp", help="Skip neural UVDoc dewarping (useful for flat scans)."),
-    pages: Optional[str] = typer.Option(None, "-p", "--pages", help="1-indexed PDF/folder page range (e.g. '1-3, 5')."),
-    mineru_backend: Optional[str] = typer.Option(None, "--mineru-backend", help="Override MinerU backend mode."),
+    pages: str | None = typer.Option(None, "-p", "--pages", help="1-indexed PDF/folder page range (e.g. '1-3, 5')."),
+    mineru_backend: str | None = typer.Option(None, "--mineru-backend", help="Override MinerU backend mode."),
 ) -> None:
     """Convert real book photos into high-fidelity vector PDFs with dual-track native annotations."""
     overrides: dict = {}
