@@ -13,7 +13,6 @@ from typing import Any
 
 import cv2
 
-
 _TIER_MAP = {
     "vlm-transformers": "standard",
     "standard": "standard",
@@ -55,24 +54,36 @@ def _prepare_upscaled_input(src: Path, out_dir: Path) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="FullCR isolated MinerU 4.x worker")
-    ap.add_argument("--input", required=True, type=Path)
-    ap.add_argument("--output-json", required=True, type=Path)
+    ap.add_argument("--input", type=Path, default=None)
+    ap.add_argument("--output-json", type=Path, default=None)
+    ap.add_argument("--manifest", type=Path, default=None, help="JSON list of {input, output_json} pairs for batch parsing")
     ap.add_argument("--backend", default="standard")
     args = ap.parse_args()
+
+    tasks: list[tuple[Path, Path]] = []
+    if args.manifest is not None:
+        raw_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        for entry in raw_manifest:
+            tasks.append((Path(entry["input"]).resolve(), Path(entry["output_json"]).resolve()))
+    elif args.input is not None and args.output_json is not None:
+        tasks.append((args.input.resolve(), args.output_json.resolve()))
+    else:
+        ap.error("Specify either --manifest or both --input and --output-json")
 
     from mineru.parser.mineru_parser import MinerUParser
 
     tier = _TIER_MAP.get(args.backend.strip().lower(), "standard")
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    parse_src = _prepare_upscaled_input(args.input.resolve(), args.output_json.parent)
-
     parser = MinerUParser(tier=tier, parse_mode="auto")  # type: ignore[arg-type]
-    result = parser.parse(parse_src)
-    payload = _strip_b64(result.middle_json.model_dump(mode="json"))
-    args.output_json.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+
+    for src_path, out_json in tasks:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        parse_src = _prepare_upscaled_input(src_path, out_json.parent)
+        result = parser.parse(parse_src)
+        payload = _strip_b64(result.middle_json.model_dump(mode="json"))
+        out_json.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":

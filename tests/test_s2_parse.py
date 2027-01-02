@@ -531,6 +531,99 @@ def test_centered_title_sets_center_align_while_left_heading_stays_left() -> Non
     assert titles[1].align == "left"
 
 
+def test_mineru_backend_batches_multiple_pages_in_one_subprocess_with_timeout(tmp_path: Path, monkeypatch) -> None:
+    """MinerUBackend.parse_pages must invoke _mineru_worker once with --manifest and a subprocess timeout."""
+    import json
+    import subprocess
+
+    import cv2
+    import numpy as np
+
+    from fullcr.stages.s2_parse import MinerUBackend
+
+    p1 = tmp_path / "p1.png"
+    p2 = tmp_path / "p2.png"
+    for p in (p1, p2):
+        cv2.imwrite(str(p), np.full((200, 150, 3), 255, dtype=np.uint8))
+
+    invocations: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        invocations.append({"cmd": list(cmd), "timeout": kwargs.get("timeout")})
+        assert "--manifest" in cmd
+        manifest_path = Path(cmd[cmd.index("--manifest") + 1])
+        entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for entry in entries:
+            out_p = Path(entry["output_json"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps({"schema": "docvortex.middle", "pages": [{"page_idx": 0, "blocks": []}]}),
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("fullcr.stages.s2_parse.subprocess.run", fake_run)
+    cfg = FullCRConfig.from_env(offline=True)
+    backend = MinerUBackend(cfg)
+    irs = backend.parse_pages([(p1, tmp_path / "w1", 0), (p2, tmp_path / "w2", 1)])
+    assert len(irs) == 2
+    assert len(invocations) == 1
+    assert invocations[0]["timeout"] is not None and invocations[0]["timeout"] >= 60
+
+
+
+def test_binds_exam_style_caption_like_problem_solution_figure() -> None:
+    """Exam captions such as '第2题解图', '题3图', '附图1' directly below a figure must bind as figure_caption."""
+    v4_middle = {
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "is_full_document": True,
+        "pages": [
+            {
+                "page_idx": 0,
+                "blocks": [
+                    {
+                        "type": "image",
+                        "index": 0,
+                        "bbox": [0.374, 0.506, 0.468, 0.641],
+                        "content": [
+                            {"type": "image_body", "index": 0, "bbox": [0.374, 0.506, 0.468, 0.641], "content": ""}
+                        ],
+                    },
+                    {
+                        "type": "text",
+                        "index": 1,
+                        "bbox": [0.400, 0.647, 0.453, 0.661],
+                        "content": [{"type": "text", "content": "第2题解图"}],
+                    },
+                    {
+                        "type": "image",
+                        "index": 2,
+                        "bbox": [0.60, 0.20, 0.85, 0.35],
+                        "content": [
+                            {"type": "image_body", "index": 2, "bbox": [0.60, 0.20, 0.85, 0.35], "content": ""}
+                        ],
+                    },
+                    {
+                        "type": "text",
+                        "index": 3,
+                        "bbox": [0.68, 0.355, 0.78, 0.375],
+                        "content": [{"type": "text", "content": "附图 1"}],
+                    },
+                ],
+            }
+        ],
+    }
+    ir = mineru_middle_json_to_page_ir(v4_middle, page_size=(2608, 1943))
+    figs = [b for b in ir.blocks if b.type == "figure"]
+    caps = {b.id: b for b in ir.blocks if b.type == "figure_caption"}
+    assert len(figs) == 2
+    assert len(caps) == 2
+    assert all(f.caption_block_id in caps for f in figs)
+    assert {"第2题解图", "附图 1"} == {c.content for c in caps.values()}
+
+
+
 
 
 

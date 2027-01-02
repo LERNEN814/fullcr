@@ -15,11 +15,13 @@ from PIL import Image
 from fullcr.config import FullCRConfig
 from fullcr.schema import Block, BlockType, FigureLabel, PageIR, PageMeta
 
-
 _TAG_RE = re.compile(r"\\tag\{([^}]+)\}")
 _TRAILING_EQNUM_RE = re.compile(r"\s*([（(]\s*\d+(?:[-.\u2013]\d+)*[a-zA-Z]?\s*[）)])\s*$")
 _STANDALONE_EQNUM_RE = re.compile(r"^\s*([（(]\s*\d+(?:[-.\u2013]\d+)*[a-zA-Z]?\s*[）)])\s*$")
-_CAPTION_PREFIX_RE = re.compile(r"^\s*(?:图|表|Fig\.?|Figure|Table)\s*\d+", re.IGNORECASE)
+_CAPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:附?[图表]|Fig\.?|Figure|Table)\s*(?:\d+|[（(][a-zA-Z0-9]+[）)])|(?:第\s*\d+\s*题|题\s*\d+)\s*(?:解|示|附)?[图表])",
+    re.IGNORECASE,
+)
 _PAGE_NUM_RE = re.compile(r"^[-\u2014\s]*(\d+|[ivxlcdmIVXLCDM]+)[-\u2014\s]*$")
 _ASCII_WORD_END_RE = re.compile(r"[A-Za-z0-9.,;:!?)}\]]$")
 _ASCII_WORD_START_RE = re.compile(r"^[A-Za-z0-9(\[{]")
@@ -31,6 +33,10 @@ class ParserBackend(ABC):
     @abstractmethod
     def parse_page(self, clean_page_path: Path, workdir: Path, page_idx: int = 0) -> PageIR:
         raise NotImplementedError
+
+    def parse_pages(self, items: list[tuple[Path, Path, int]]) -> list[PageIR]:
+        """Parse multiple pages; subclasses may override to batch model loading in one isolated worker."""
+        return [self.parse_page(clean_path, workdir, page_idx=page_idx) for clean_path, workdir, page_idx in items]
 
 
 def _norm_bbox(bbox: list[float] | tuple[float, ...], width: float, height: float) -> tuple[float, float, float, float]:
@@ -799,12 +805,9 @@ class MinerUBackend(ParserBackend):
     def __init__(self, config: FullCRConfig) -> None:
         self.config = config
 
-    def parse_page(self, clean_page_path: Path, workdir: Path, page_idx: int = 0) -> PageIR:
-        mineru_out = (workdir / "mineru_raw").resolve()
-        mineru_out.mkdir(parents=True, exist_ok=True)
+    def _build_env(self) -> dict[str, str]:
         mineru_home = (self.config.model_cache_dir / "mineru").resolve()
         mineru_home.mkdir(parents=True, exist_ok=True)
-
         env = os.environ.copy()
         env["MINERU_HOME"] = str(mineru_home)
         env.setdefault("HF_HOME", str(self.config.model_cache_dir))
@@ -816,7 +819,30 @@ class MinerUBackend(ParserBackend):
             env["TRANSFORMERS_OFFLINE"] = "1"
         else:
             env.setdefault("MINERU_MODEL_SOURCE", "auto")
+        return env
 
+    def _invoke_worker(self, cmd: list[str], num_pages: int) -> None:
+        timeout_sec = max(300, 120 * max(1, num_pages))
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=self._build_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"MinerU subprocess timed out after {timeout_sec}s") from exc
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or "")[-1200:] or (proc.stdout or "")[-1200:]
+            raise RuntimeError(f"MinerU subprocess failed (exit {proc.returncode}): {err_tail}")
+
+    def parse_page(self, clean_page_path: Path, workdir: Path, page_idx: int = 0) -> PageIR:
+        mineru_out = (workdir / "mineru_raw").resolve()
+        mineru_out.mkdir(parents=True, exist_ok=True)
         out_json = mineru_out / f"{clean_page_path.stem}_middle.json"
         cmd = [
             sys.executable,
@@ -829,19 +855,7 @@ class MinerUBackend(ParserBackend):
             "--backend",
             self.config.mineru_backend,
         ]
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or "")[-1200:] or (proc.stdout or "")[-1200:]
-            raise RuntimeError(f"MinerU subprocess failed (exit {proc.returncode}): {err_tail}")
-
+        self._invoke_worker(cmd, num_pages=1)
         if not out_json.exists():
             raise FileNotFoundError(f"MinerU worker completed but {out_json} was not created")
 
@@ -849,6 +863,47 @@ class MinerUBackend(ParserBackend):
         with Image.open(clean_page_path) as im:
             page_size = im.size
         return mineru_middle_json_to_page_ir(middle_data, page_size=page_size, page_idx=page_idx)
+
+    def parse_pages(self, items: list[tuple[Path, Path, int]]) -> list[PageIR]:
+        if not items:
+            return []
+        if len(items) == 1:
+            clean_path, workdir, page_idx = items[0]
+            return [self.parse_page(clean_path, workdir, page_idx=page_idx)]
+
+        manifest_entries: list[dict[str, str]] = []
+        outputs: list[tuple[Path, Path, int]] = []
+        for clean_path, workdir, page_idx in items:
+            mineru_out = (workdir / "mineru_raw").resolve()
+            mineru_out.mkdir(parents=True, exist_ok=True)
+            out_json = mineru_out / f"{clean_path.stem}_middle.json"
+            manifest_entries.append({"input": str(clean_path.resolve()), "output_json": str(out_json)})
+            outputs.append((clean_path, out_json, page_idx))
+
+        manifest_dir = (items[0][1] / "mineru_raw").resolve()
+        manifest_path = manifest_dir / "_batch_manifest.json"
+        manifest_path.write_text(json.dumps(manifest_entries, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "fullcr.stages._mineru_worker",
+            "--manifest",
+            str(manifest_path),
+            "--backend",
+            self.config.mineru_backend,
+        ]
+        self._invoke_worker(cmd, num_pages=len(items))
+
+        results: list[PageIR] = []
+        for clean_path, out_json, page_idx in outputs:
+            if not out_json.exists():
+                raise FileNotFoundError(f"MinerU worker completed but {out_json} was not created")
+            middle_data = json.loads(out_json.read_text(encoding="utf-8"))
+            with Image.open(clean_path) as im:
+                page_size = im.size
+            results.append(mineru_middle_json_to_page_ir(middle_data, page_size=page_size, page_idx=page_idx))
+        return results
 
 
 def run_stage2(
@@ -867,3 +922,23 @@ def run_stage2(
         encoding="utf-8",
     )
     return page_ir
+
+
+def run_stage2_batch(
+    items: list[tuple[Path, Path, int]],
+    config: FullCRConfig,
+    backend: ParserBackend | None = None,
+) -> list[PageIR]:
+    """Execute Stage 2 across multiple pages in a single batched backend invocation and persist page_ir.json."""
+    if not items:
+        return []
+    for _, workdir, _ in items:
+        workdir.mkdir(parents=True, exist_ok=True)
+    active_backend = backend or MinerUBackend(config)
+    page_irs = active_backend.parse_pages(items)
+    for (_, workdir, _), page_ir in zip(items, page_irs, strict=True):
+        (workdir / "page_ir.json").write_text(
+            page_ir.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+    return page_irs

@@ -1,26 +1,29 @@
 from __future__ import annotations
 
+import json
+import logging
 import re
 import shutil
 import statistics
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pymupdf
 
 from fullcr.config import FullCRConfig
 from fullcr.flash_client import FlashClient, FlashClientProtocol, FlashConfigError
-from fullcr.schema import PageIR, RollingContext
-from fullcr.stages.s1_restore import RestoreOutputs, imread_unicode, run_stage1
-from fullcr.stages.s2_parse import ParserBackend, run_stage2
+from fullcr.schema import FigureAsset, PageIR, QAResult, RollingContext
+from fullcr.stages.s1_restore import RestoreOutputs, UVDocDewarper, imread_unicode, run_stage1
+from fullcr.stages.s2_parse import ParserBackend, run_stage2_batch
 from fullcr.stages.s3_diagrams import run_stage3
-from fullcr.stages.s4_qa import run_stage4
+from fullcr.stages.s4_qa import run_stage4, update_rolling_context
 from fullcr.stages.s5_typst import compute_page_size_mm, run_stage5
 from fullcr.stages.s6_pdf_post import merge_pdfs, run_stage6
 
-
+logger = logging.getLogger(__name__)
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 
@@ -76,6 +79,7 @@ def collect_input_pages(
     workdir: Path,
     pdf_dpi: int = 300,
     pages: str | None = None,
+    resume: bool = False,
 ) -> list[Path]:
     """Expand a single image, image directory, or scanned PDF into an ordered list of page image paths."""
     if not input_path.exists():
@@ -106,13 +110,44 @@ def collect_input_pages(
                 pdir = workdir / f"page_{out_idx + 1:03d}"
                 pdir.mkdir(parents=True, exist_ok=True)
                 out_png = pdir / "input.png"
-                page = doc[src_idx]
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                pix.save(str(out_png))
+                if not (resume and out_png.exists()):
+                    page = doc[src_idx]
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                    pix.save(str(out_png))
                 out_pages.append(out_png)
         return out_pages
 
     raise ValueError(f"Unsupported input format: {input_path.suffix}")
+
+
+def _load_cached_stage3(pdir: Path) -> dict[str, FigureAsset] | None:
+    cache_path = pdir / "figures_resolved.json"
+    if not cache_path.exists():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        assets = {k: FigureAsset.model_validate(v) for k, v in raw.items()}
+        for asset in assets.values():
+            if asset.asset_path and not Path(asset.asset_path).exists():
+                return None
+        return assets
+    except (OSError, ValueError):
+        return None
+
+
+def _load_cached_stage4(pdir: Path) -> tuple[PageIR, QAResult] | None:
+    patched_path = pdir / "patched_ir.json"
+    qa_path = pdir / "qa_annotations.json"
+    if not (patched_path.exists() and qa_path.exists()):
+        return None
+    try:
+        patched_ir = PageIR.model_validate_json(patched_path.read_text(encoding="utf-8"))
+        qa_res = QAResult.model_validate_json(qa_path.read_text(encoding="utf-8"))
+        return patched_ir, qa_res
+    except (OSError, ValueError):
+        return None
 
 
 def _load_cached_stage1(pdir: Path) -> RestoreOutputs | None:
@@ -182,42 +217,86 @@ def run_pipeline(
             )
 
     try:
-        input_pages = collect_input_pages(input_path, active_workdir, pdf_dpi=config.pdf_dpi, pages=pages)
+        input_pages = collect_input_pages(
+            input_path,
+            active_workdir,
+            pdf_dpi=config.pdf_dpi,
+            pages=pages,
+            resume=resume,
+        )
         total = len(input_pages)
         _emit("init", 0, total, f"准备处理 {total} 页文档")
 
-        # Phase A: Sequential Local GPU Stages (Stage 1 -> Stage 2) to stay <= 6.5 GB VRAM
-        restore_outputs: list[RestoreOutputs] = []
-        page_irs: list[PageIR] = []
-
+        # Phase A.1: Batched Stage 1 (load UVDoc once across all uncached pages, then free 100% VRAM before Stage 2)
+        restore_outputs: list[RestoreOutputs | None] = [None] * total
+        pending_s1: list[tuple[int, Path, Path]] = []
         for idx, page_img in enumerate(input_pages):
             pdir = active_workdir / f"page_{idx + 1:03d}"
             pdir.mkdir(parents=True, exist_ok=True)
+            cached_s1 = _load_cached_stage1(pdir) if resume else None
+            if cached_s1 is not None:
+                restore_outputs[idx] = cached_s1
+            else:
+                pending_s1.append((idx, page_img, pdir))
 
-            _emit("stage1", idx + 1, total, f"第 {idx + 1}/{total} 页：图像展平与去底增强")
-            s1_out = _load_cached_stage1(pdir) if resume else None
-            if s1_out is None:
-                s1_out = run_stage1(
-                    page_img,
-                    pdir,
-                    config,
-                    use_neural_dewarp=use_neural_dewarp,
-                )
-            restore_outputs.append(s1_out)
+        if pending_s1:
+            if use_neural_dewarp:
+                dewarper_ctx: UVDocDewarper | None = None
+                try:
+                    dewarper_ctx = UVDocDewarper(
+                        device=config.device,
+                        cache_dir=config.model_cache_dir,
+                        model_id=config.uvdoc_model_id,
+                        local_files_only=config.offline,
+                    )
+                    dewarper_ctx.__enter__()
+                except Exception as exc:  # noqa: BLE001 - graceful fallback if UVDoc cannot initialize
+                    logger.warning("UVDoc batch initialization skipped/failed (%s); continuing without neural dewarp.", exc)
+                    dewarper_ctx = None
+                try:
+                    for idx, page_img, pdir in pending_s1:
+                        _emit("stage1", idx + 1, total, f"第 {idx + 1}/{total} 页：图像展平与去底增强")
+                        restore_outputs[idx] = run_stage1(
+                            page_img,
+                            pdir,
+                            config,
+                            use_neural_dewarp=(dewarper_ctx is not None),
+                            dewarper=dewarper_ctx,
+                        )
+                finally:
+                    if dewarper_ctx is not None:
+                        dewarper_ctx.__exit__(None, None, None)
+            else:
+                for idx, page_img, pdir in pending_s1:
+                    _emit("stage1", idx + 1, total, f"第 {idx + 1}/{total} 页：图像展平与去底增强")
+                    restore_outputs[idx] = run_stage1(
+                        page_img,
+                        pdir,
+                        config,
+                        use_neural_dewarp=False,
+                    )
 
-            _emit("stage2", idx + 1, total, f"第 {idx + 1}/{total} 页：MinerU 版面与公式解析")
+        resolved_s1: list[RestoreOutputs] = [out for out in restore_outputs if out is not None]
+
+        # Phase A.2: Batched Stage 2 (single isolated MinerU worker parses all uncached pages, then exits to reclaim VRAM)
+        page_irs_slots: list[PageIR | None] = [None] * total
+        pending_s2: list[tuple[Path, Path, int]] = []
+        for idx, s1_out in enumerate(resolved_s1):
+            pdir = active_workdir / f"page_{idx + 1:03d}"
             ir_cache = pdir / "page_ir.json"
             if resume and ir_cache.exists():
-                page_ir = PageIR.model_validate_json(ir_cache.read_text(encoding="utf-8"))
+                page_irs_slots[idx] = PageIR.model_validate_json(ir_cache.read_text(encoding="utf-8"))
             else:
-                page_ir = run_stage2(
-                    s1_out.clean_page_path,
-                    pdir,
-                    config,
-                    backend=parser_backend,
-                    page_idx=idx,
-                )
-            page_irs.append(page_ir)
+                pending_s2.append((s1_out.clean_page_path, pdir, idx))
+
+        if pending_s2:
+            _emit("stage2", pending_s2[0][2] + 1, total, f"Stage 2：批量解析 {len(pending_s2)}/{total} 页版面与公式")
+            parsed_batch = run_stage2_batch(pending_s2, config, backend=parser_backend)
+            for (_, _, idx), parsed_ir in zip(pending_s2, parsed_batch, strict=True):
+                page_irs_slots[idx] = parsed_ir
+                _emit("stage2", idx + 1, total, f"第 {idx + 1}/{total} 页：MinerU 版面与公式解析完成")
+
+        page_irs: list[PageIR] = [ir for ir in page_irs_slots if ir is not None]
 
         # Keep per-page orientation fidelity when mixing portrait + landscape sheets
         has_mixed_orient = (
@@ -230,31 +309,51 @@ def run_pipeline(
         rolling_ctx = RollingContext()
         final_page_pdfs: list[Path] = []
 
-        for idx, (s1_out, page_ir) in enumerate(zip(restore_outputs, page_irs)):
+        for idx, (s1_out, page_ir) in enumerate(zip(resolved_s1, page_irs, strict=True)):
             pdir = active_workdir / f"page_{idx + 1:03d}"
 
             _emit("stage3_4", idx + 1, total, f"第 {idx + 1}/{total} 页：插图矢量化与内容校验")
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_s3 = pool.submit(
-                    run_stage3,
-                    page_ir,
-                    s1_out.clean_page_path,
-                    s1_out.dewarped_orig_path,
-                    pdir,
-                    config,
-                    active_flash,
-                )
-                fut_s4 = pool.submit(
-                    run_stage4,
-                    page_ir,
-                    s1_out.dewarped_orig_path,
-                    pdir,
-                    config,
-                    active_flash,
-                    rolling_ctx,
-                )
-                figures = fut_s3.result()
-                patched_ir, qa_result, rolling_ctx = fut_s4.result()
+            cached_s3 = _load_cached_stage3(pdir) if resume else None
+            cached_s4 = _load_cached_stage4(pdir) if resume else None
+
+            if cached_s3 is not None and cached_s4 is not None:
+                figures = cached_s3
+                patched_ir, qa_result = cached_s4
+                rolling_ctx = update_rolling_context(rolling_ctx, patched_ir)
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_s3 = (
+                        None
+                        if cached_s3 is not None
+                        else pool.submit(
+                            run_stage3,
+                            page_ir,
+                            s1_out.clean_page_path,
+                            s1_out.dewarped_orig_path,
+                            pdir,
+                            config,
+                            active_flash,
+                        )
+                    )
+                    fut_s4 = (
+                        None
+                        if cached_s4 is not None
+                        else pool.submit(
+                            run_stage4,
+                            page_ir,
+                            s1_out.dewarped_orig_path,
+                            pdir,
+                            config,
+                            active_flash,
+                            rolling_ctx,
+                        )
+                    )
+                    figures = cached_s3 if cached_s3 is not None else fut_s3.result()  # type: ignore[union-attr]
+                    if cached_s4 is not None:
+                        patched_ir, qa_result = cached_s4
+                        rolling_ctx = update_rolling_context(rolling_ctx, patched_ir)
+                    else:
+                        patched_ir, qa_result, rolling_ctx = fut_s4.result()  # type: ignore[union-attr]
 
             _emit("stage5", idx + 1, total, f"第 {idx + 1}/{total} 页：Typst 矢量排版编译")
             page_sz = unified_page_size_mm or compute_page_size_mm(patched_ir.page_meta.aspect_ratio)

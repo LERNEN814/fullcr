@@ -2,17 +2,16 @@ from __future__ import annotations
 
 import gc
 import logging
-import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Self
 
 import cv2
 import numpy as np
 from PIL import Image
 
 from fullcr.config import FullCRConfig
-
 
 logger = logging.getLogger(__name__)
 
@@ -159,12 +158,12 @@ def isolate_single_page(img_bgr: np.ndarray) -> tuple[np.ndarray, tuple[int, int
         if spine_left is not None:
             if float(spine_left.max() - spine_left.min()) > 4.0:
                 for row_y in range(h):
-                    cut = int(round(spine_left[row_y]))
+                    cut = round(float(spine_left[row_y]))
                     if cut > 0:
                         working[row_y, :cut] = paper_bgr
                 x0 = max(x0, int(np.floor(spine_left.min())) - 2)
             else:
-                x0 = max(x0, int(round(float(np.mean(spine_left)))))
+                x0 = max(x0, round(float(np.mean(spine_left))))
 
     if x1 > int(0.95 * w):
         spine_right = _trace_spine_crease(
@@ -177,12 +176,12 @@ def isolate_single_page(img_bgr: np.ndarray) -> tuple[np.ndarray, tuple[int, int
         if spine_right is not None:
             if float(spine_right.max() - spine_right.min()) > 4.0:
                 for row_y in range(h):
-                    cut = int(round(spine_right[row_y]))
+                    cut = round(float(spine_right[row_y]))
                     if cut < w:
                         working[row_y, cut:] = paper_bgr
                 x1 = min(x1, int(np.ceil(spine_right.max())) + 2)
             else:
-                x1 = min(x1, int(round(float(np.mean(spine_right)))))
+                x1 = min(x1, round(float(np.mean(spine_right))))
 
     # Top/bottom genuinely dark desk borders (never soft ambient paper shadow)
     y0, y1 = 0, h
@@ -238,11 +237,20 @@ def suppress_color_ink_and_bleedthrough(
     h, w = gray.shape[:2]
 
     # Slowly-varying paper illumination estimation via morphological closing + Gaussian blur
-    bg_k = max(15, (min(h, w) // 25) | 1)
-    bg_k = min(bg_k, 81)
-    morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_k, bg_k))
-    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, morph_kernel)
-    bg = cv2.GaussianBlur(bg, (bg_k, bg_k), 0).astype(np.float32)
+    # Downsample 4x on high-res scans (>=600px) for ~10-15x faster CPU background estimation
+    if min(h, w) >= 600:
+        hs, ws = max(32, h // 4), max(32, w // 4)
+        gray_small = cv2.resize(gray, (ws, hs), interpolation=cv2.INTER_AREA)
+        bg_k = min(31, max(9, (min(hs, ws) // 25) | 1))
+        morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_k, bg_k))
+        bg_small = cv2.morphologyEx(gray_small, cv2.MORPH_CLOSE, morph_kernel)
+        bg_small = cv2.GaussianBlur(bg_small, (bg_k, bg_k), 0).astype(np.float32)
+        bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        bg_k = min(81, max(15, (min(h, w) // 25) | 1))
+        morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_k, bg_k))
+        bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, morph_kernel)
+        bg = cv2.GaussianBlur(bg, (bg_k, bg_k), 0).astype(np.float32)
 
     norm = np.clip((gray.astype(np.float32) / np.maximum(bg, 1.0)) * 255.0, 0.0, 255.0)
 
@@ -284,37 +292,59 @@ def _trim_dark_frame(img_bgr: np.ndarray) -> np.ndarray:
     return img_bgr[y0:y1, x0:x1].copy()
 
 
-def dewarp_uvdoc(
-    img_bgr: np.ndarray,
-    device: str = "cuda",
-    cache_dir: Path | None = None,
-    model_id: str = "PaddlePaddle/UVDoc_safetensors",
-    local_files_only: bool = False,
-) -> np.ndarray:
-    """Geometrically unwarp a curved book photo using UVDoc PyTorch weights and release VRAM."""
-    import torch
-    import transformers
+class UVDocDewarper:
+    """Reusable context manager that loads UVDoc weights once for a batch of pages and frees VRAM on exit."""
 
-    if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("HF_HOME", str(cache_dir))
+    def __init__(
+        self,
+        device: str = "cuda",
+        cache_dir: Path | None = None,
+        model_id: str = "PaddlePaddle/UVDoc_safetensors",
+        local_files_only: bool = False,
+    ) -> None:
+        self.device = device
+        self.cache_dir = cache_dir
+        self.model_id = model_id
+        self.local_files_only = local_files_only
+        self._use_device = "cpu"
+        self._processor: object | None = None
+        self._model: object | None = None
 
-    prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
-    if local_files_only:
-        os.environ["HF_HUB_OFFLINE"] = "1"
+    def __enter__(self) -> Self:
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        import torch
+        import transformers
 
-    use_device = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
-    model = None
-    processor = None
-    try:
+        self._use_device = "cuda" if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
         load_kwargs = {
-            "cache_dir": str(cache_dir) if cache_dir else None,
-            "local_files_only": local_files_only,
+            "cache_dir": str(self.cache_dir) if self.cache_dir else None,
+            "local_files_only": self.local_files_only,
         }
-        processor = transformers.AutoImageProcessor.from_pretrained(model_id, **load_kwargs)
-        model = transformers.AutoModel.from_pretrained(model_id, **load_kwargs)
-        model = model.to(use_device)
+        self._processor = transformers.AutoImageProcessor.from_pretrained(self.model_id, **load_kwargs)
+        model = transformers.AutoModel.from_pretrained(self.model_id, **load_kwargs)
+        model = model.to(self._use_device)
         model.eval()
+        self._model = model
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._model = None
+        self._processor = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+    def dewarp(self, img_bgr: np.ndarray) -> np.ndarray:
+        """Geometrically unwarp a single curved book photo using the loaded UVDoc model."""
+        if self._model is None or self._processor is None:
+            raise RuntimeError("UVDocDewarper must be used inside a 'with' block before calling dewarp().")
+        import torch
 
         # Add 2% paper-colored buffer (protecting edge headers/page numbers) + 5% dark neutral
         # frame matching UVDoc's training domain so the predicted mesh covers 100% of the page.
@@ -336,11 +366,12 @@ def dewarp_uvdoc(
         )
 
         pil_rgb = Image.fromarray(cv2.cvtColor(padded, cv2.COLOR_BGR2RGB))
-        inputs = processor(images=pil_rgb, return_tensors="pt")
+        processor: object = self._processor
+        inputs = processor(images=pil_rgb, return_tensors="pt")  # type: ignore[operator]
         orig_images = inputs.pop("original_images", None)
-        tensor_inputs = {k: v.to(use_device) if hasattr(v, "to") else v for k, v in inputs.items()}
+        tensor_inputs = {k: v.to(self._use_device) if hasattr(v, "to") else v for k, v in inputs.items()}
         with torch.no_grad():
-            outputs = model(**tensor_inputs)
+            outputs = self._model(**tensor_inputs)  # type: ignore[operator]
 
         if hasattr(processor, "post_process_document_rectification") and orig_images is not None:
             rectified = processor.post_process_document_rectification(outputs.last_hidden_state, orig_images)
@@ -365,17 +396,23 @@ def dewarp_uvdoc(
                             arr = np.clip(arr * (255.0 if arr.max() <= 1.0 else 1.0), 0, 255).astype(np.uint8)
                         return _trim_dark_frame(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
         return img_bgr.copy()
-    finally:
-        if local_files_only:
-            if prev_hf_offline is None:
-                os.environ.pop("HF_HUB_OFFLINE", None)
-            else:
-                os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
-        del model
-        del processor
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+
+
+def dewarp_uvdoc(
+    img_bgr: np.ndarray,
+    device: str = "cuda",
+    cache_dir: Path | None = None,
+    model_id: str = "PaddlePaddle/UVDoc_safetensors",
+    local_files_only: bool = False,
+) -> np.ndarray:
+    """Geometrically unwarp a curved book photo using UVDoc PyTorch weights and release VRAM."""
+    with UVDocDewarper(
+        device=device,
+        cache_dir=cache_dir,
+        model_id=model_id,
+        local_files_only=local_files_only,
+    ) as dewarper:
+        return dewarper.dewarp(img_bgr)
 
 
 def run_stage1(
@@ -384,6 +421,7 @@ def run_stage1(
     config: FullCRConfig,
     use_neural_dewarp: bool = True,
     deshadow_hook: Callable[[np.ndarray], np.ndarray] | None = None,
+    dewarper: UVDocDewarper | None = None,
 ) -> RestoreOutputs:
     """Execute Stage 1 restoration producing full-color dewarped_orig + clean monochrome page + handwriting mask."""
     workdir.mkdir(parents=True, exist_ok=True)
@@ -392,14 +430,17 @@ def run_stage1(
 
     if use_neural_dewarp:
         try:
-            dewarped = dewarp_uvdoc(
-                cropped,
-                device=config.device,
-                cache_dir=config.model_cache_dir,
-                model_id=config.uvdoc_model_id,
-                local_files_only=config.offline,
-            )
-        except Exception as exc:
+            if dewarper is not None:
+                dewarped = dewarper.dewarp(cropped)
+            else:
+                dewarped = dewarp_uvdoc(
+                    cropped,
+                    device=config.device,
+                    cache_dir=config.model_cache_dir,
+                    model_id=config.uvdoc_model_id,
+                    local_files_only=config.offline,
+                )
+        except Exception as exc:  # noqa: BLE001 - graceful fallback when optional UVDoc weights unavailable
             logger.warning("UVDoc neural dewarp skipped/failed (%s); continuing with cropped page.", exc)
             dewarped = cropped
     else:

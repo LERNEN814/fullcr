@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import cv2
 import numpy as np
 
@@ -29,7 +30,7 @@ def _make_book_photo_with_left_gutter() -> np.ndarray:
 
 def test_isolate_single_page_cuts_left_gutter_without_clipping_target_text() -> None:
     img = _make_book_photo_with_left_gutter()
-    cropped, (x0, y0, x1, y1) = isolate_single_page(img)
+    cropped, (x0, _y0, x1, _y1) = isolate_single_page(img)
 
     # Gutter valley around x=140 must be cropped off, without slicing into x=190 main text
     assert 120 <= x0 <= 175
@@ -110,7 +111,7 @@ def test_isolate_single_page_on_real_page_233_keeps_curved_left_text_and_bottom_
     from fullcr.stages.s1_restore import imread_unicode
 
     raw = imread_unicode(sample_page233_path)
-    h, w = raw.shape[:2]
+    h, _w = raw.shape[:2]
     cropped, (x0, y0, x1, y1) = isolate_single_page(raw)
 
     # Diagonal spine crease on page_233.jpg runs from x~95 (top) to x~52 (bottom);
@@ -154,13 +155,14 @@ def test_isolate_single_page_trims_dark_left_desk_and_keeps_left_dark_figure() -
     # Case 2: gutter-free loose sheet with a tall dark figure/sidebar at x=80..220, y=250..900
     fig_img = np.full((1200, 1000, 3), 240, dtype=np.uint8)
     fig_img[250:900, 80:220] = (45, 45, 45)
-    _, (fx0, _, fx1, _) = isolate_single_page(fig_img)
+    _, (fx0, _, _fx1, _) = isolate_single_page(fig_img)
     assert fx0 <= 20, f"Loose sheet dark figure falsely sliced off at x0={fx0}"
 
 
 def test_dewarp_uvdoc_unwraps_dict_tensor_and_respects_offline_local_files_only(monkeypatch, tmp_path: Path) -> None:
     """Critical #2: dewarp_uvdoc must unwrap transformers dict['images'] CUDA/CPU tensor and pass local_files_only=offline."""
     import torch
+
     from fullcr.stages import s1_restore
 
     recorded_kwargs: list[dict] = []
@@ -219,7 +221,7 @@ def test_isolate_single_page_traces_diagonal_spine_preserving_bottom_left_text()
     img = np.full((h, w, 3), 232, dtype=np.uint8)
     # Draw diagonal dark spine crease from x=115 (y=0) to x=60 (y=999)
     for y in range(h):
-        cx = int(round(115 - 55 * (y / (h - 1))))
+        cx = round(115 - 55 * (y / (h - 1)))
         for dx in range(-18, 19):
             xx = cx + dx
             if 0 <= xx < w:
@@ -230,7 +232,7 @@ def test_isolate_single_page_traces_diagonal_spine_preserving_bottom_left_text()
     # Bottom-left main page text at x=82..200, y=880 (right of bottom spine x=66, left of top spine x=115!) -> MUST survive!
     cv2.putText(img, "MAIN", (82, 880), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (25, 25, 25), 2)
 
-    cropped, (x0, y0, x1, y1) = isolate_single_page(img)
+    cropped, (x0, _y0, _x1, _y1) = isolate_single_page(img)
     gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
     # Must not slice vertically past bottom-left main text at x=82
     assert x0 <= 74, f"Vertical cut sliced off diagonal bottom-left text: x0={x0}"
@@ -263,10 +265,60 @@ def test_isolate_single_page_does_not_mistake_thin_printed_exam_border_frame_for
     cv2.rectangle(img, (120, 100), (880, 1280), (15, 15, 15), 2)
     cv2.putText(img, "EXAM TITLE", (320, 220), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 2)
 
-    cropped, (x0, y0, x1, y1) = isolate_single_page(img)
+    cropped, (x0, _y0, x1, _y1) = isolate_single_page(img)
     assert x0 <= 20, f"Thin left exam border falsely cropped as spine: x0={x0}"
     assert x1 >= w - 20, f"Thin right exam border falsely cropped as spine: x1={x1}"
     assert cropped.shape[1] >= int(0.95 * w)
+
+
+def test_uvdoc_dewarper_context_loads_model_once_across_multiple_pages(monkeypatch, tmp_path: Path) -> None:
+    """UVDocDewarper context manager must load model weights once for a batch of pages and reuse them."""
+    import torch
+    from transformers import AutoImageProcessor, AutoModel
+
+    from fullcr.stages.s1_restore import UVDocDewarper
+
+    load_counts = {"proc": 0, "model": 0}
+
+    class FakeProcessor:
+        def __call__(self, images, return_tensors="pt"):
+            return {"pixel_values": torch.zeros((1, 3, 16, 16)), "original_images": [images]}
+
+        def post_process_document_rectification(self, hidden, orig_images):
+            return [{"images": torch.full((40, 30, 3), 220, dtype=torch.uint8)}]
+
+    class FakeOut:
+        last_hidden_state = torch.zeros((1, 2, 16, 16))
+
+    class FakeModel:
+        def to(self, dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def __call__(self, **kwargs):
+            return FakeOut()
+
+    def _load_proc(cls, m, **kw):
+        load_counts["proc"] += 1
+        return FakeProcessor()
+
+    def _load_model(cls, m, **kw):
+        load_counts["model"] += 1
+        return FakeModel()
+
+    monkeypatch.setattr(AutoImageProcessor, "from_pretrained", classmethod(_load_proc))
+    monkeypatch.setattr(AutoModel, "from_pretrained", classmethod(_load_model))
+
+    img = np.full((60, 50, 3), 200, dtype=np.uint8)
+    with UVDocDewarper(device="cpu", cache_dir=tmp_path, local_files_only=True) as dewarper:
+        r1 = dewarper.dewarp(img)
+        r2 = dewarper.dewarp(img)
+        r3 = dewarper.dewarp(img)
+    assert r1.shape == r2.shape == r3.shape == (40, 30, 3)
+    assert load_counts == {"proc": 1, "model": 1}
+
 
 
 

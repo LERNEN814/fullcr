@@ -272,6 +272,7 @@ def test_pipeline_online_without_api_key_raises_config_error_and_natural_sorts_f
 ) -> None:
     """Important #7: online mode with no API key raises FlashConfigError (never silently degrades); folder uses natural numeric order; CLI respects FULLCR_OFFLINE."""
     import pytest
+
     from fullcr.flash_client import FlashConfigError
 
     folder = tmp_path / "nat_dir"
@@ -357,5 +358,61 @@ def test_parse_page_range_and_pdf_page_selection_with_progress_callback(tmp_path
     res = runner.invoke(app, ["run", str(scan_pdf), "-o", str(tmp_path / "cli_sub.pdf"), "--offline", "--pages", "1-2"])
     assert res.exit_code == 0, res.output
     assert seen_pages == ["1-2"]
+
+
+def test_pipeline_batches_s1_before_s2_and_resume_reuses_s3_s4_flash_cache(tmp_path: Path) -> None:
+    """Phase A runs all S1 before batched S2; --resume reuses cached S1/S2/S3/S4 without calling Flash again."""
+    folder = tmp_path / "batch_dir"
+    folder.mkdir()
+    _make_sample_page_png(folder / "01.png")
+    _make_sample_page_png(folder / "02.png")
+
+    order_log: list[str] = []
+
+    class BatchTrackingParser(_CountingMockParser):
+        def parse_pages(self, items: list[tuple[Path, Path, int]]) -> list[PageIR]:
+            order_log.append(f"s2_batch:{len(items)}")
+            return [self.parse_page(p, w, idx) for p, w, idx in items]
+
+    flash_calls = {"count": 0}
+
+    class CountingFlash:
+        def generate_json(self, system_prompt: str, user_prompt: str, images: list[Path] | None = None, max_image_side: int = 1024) -> dict[str, Any]:
+            flash_calls["count"] += 1
+            if "L3_svg" in system_prompt:
+                return {"route": "L2", "code": ""}
+            return {"ocr_patches": [], "content_annotations": [], "reader_notes": []}
+
+    workdir = tmp_path / "batch_work"
+    cfg = FullCRConfig.from_env(flash_api_key="dummy", offline=False)
+    parser = BatchTrackingParser()
+    run_pipeline(
+        folder,
+        tmp_path / "out1.pdf",
+        cfg,
+        workdir=workdir,
+        parser_backend=parser,
+        flash_client=CountingFlash(),
+        use_neural_dewarp=False,
+    )
+    assert order_log == ["s2_batch:2"]
+    first_flash_calls = flash_calls["count"]
+    assert first_flash_calls >= 2
+
+    # Second run with resume=True must reuse cached S1, S2, S3, and S4 (zero new parser or Flash calls)
+    run_pipeline(
+        folder,
+        tmp_path / "out2.pdf",
+        cfg,
+        workdir=workdir,
+        resume=True,
+        parser_backend=parser,
+        flash_client=CountingFlash(),
+        use_neural_dewarp=False,
+    )
+    assert parser.calls == 2
+    assert flash_calls["count"] == first_flash_calls
+    assert (tmp_path / "out2.pdf").exists()
+
 
 
