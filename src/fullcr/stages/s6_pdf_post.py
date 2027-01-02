@@ -9,7 +9,6 @@ import pymupdf
 from fullcr.schema import AnchorCoord, FigureAsset, QAResult
 from fullcr.stages.s1_restore import imread_unicode, imwrite_unicode
 
-
 _QA_COLOR_AMBER = (0.95, 0.65, 0.10)
 _READER_COLOR_BLUE = (0.15, 0.45, 0.90)
 _MIN_Y_GAP_PT = 18.0
@@ -117,7 +116,7 @@ def inject_pdf_annotations(
             page_idx = min(doc.page_count - 1, max(0, anchor.page - 1))
             page = doc[page_idx]
             for lbl in fig.in_figure_labels:
-                rx0, ry0, rx1, ry1 = lbl.bbox_rel
+                rx0, ry0, _rx1, ry1 = lbl.bbox_rel
                 lx = anchor.x_pt + rx0 * anchor.width_pt
                 ly = anchor.y_pt + ry1 * anchor.height_pt
                 font_pt = max(6.0, min(14.0, (ry1 - ry0) * anchor.height_pt * 0.85))
@@ -143,7 +142,7 @@ def render_diff_preview(
 ) -> Path:
     """Render side-by-side comparison PNG: left = dewarped original, right = reconstructed vector PDF."""
     orig = imread_unicode(dewarped_orig_path)
-    oh, ow = orig.shape[:2]
+    oh, _ow = orig.shape[:2]
 
     with pymupdf.open(final_pdf_path) as doc:
         page = doc[0]
@@ -153,7 +152,7 @@ def render_diff_preview(
         rendered_bgr = cv2.cvtColor(rendered_rgb[:, :, :3], cv2.COLOR_RGB2BGR)
 
     scale = oh / max(rendered_bgr.shape[0], 1)
-    rw = max(1, int(round(rendered_bgr.shape[1] * scale)))
+    rw = max(1, round(rendered_bgr.shape[1] * scale))
     rendered_resized = cv2.resize(rendered_bgr, (rw, oh), interpolation=cv2.INTER_AREA)
 
     divider = np.full((oh, 4, 3), 80, dtype=np.uint8)

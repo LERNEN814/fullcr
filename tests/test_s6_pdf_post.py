@@ -1,3 +1,4 @@
+from itertools import pairwise
 from pathlib import Path
 
 import cv2
@@ -95,7 +96,7 @@ def test_deoverlaps_stacked_annotations_by_at_least_16pt_and_handles_missing_anc
         assert len(annots) == 4
         ys = sorted(a.rect.y0 for a in annots)
         assert all(0 <= y <= page_h - 10 for y in ys)
-        for y_a, y_b in zip(ys, ys[1:]):
+        for y_a, y_b in pairwise(ys):
             assert (y_b - y_a) >= 16.0 - 0.5
 
 

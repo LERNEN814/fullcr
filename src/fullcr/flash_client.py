@@ -65,7 +65,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
             start = candidate.find("{")
             end = candidate.rfind("}")
             if start == -1 or end <= start:
-                raise FlashAPIError(f"Model did not return valid JSON object: {raw_text[:300]}")
+                raise FlashAPIError(f"Model did not return valid JSON object: {raw_text[:300]}") from None
             try:
                 parsed = json.loads(candidate[start : end + 1])
             except json.JSONDecodeError as exc:

@@ -16,7 +16,6 @@ from fullcr.flash_client import FlashClientProtocol
 from fullcr.schema import Block, FigureAsset, FigureLabel, PageIR
 from fullcr.stages.s1_restore import imread_unicode, imwrite_unicode
 
-
 _L2_PHOTO_KW = re.compile(r"(实物|照片|实拍|显微|外观|摄影|实验台|装置图)")
 _L3_SCHEMATIC_KW = re.compile(
     r"(电路|原理|传输线|光路|受力|框图|流程|示意图|结构图|曲线|波形|拓扑|模型|算法|状态机|矢量|等效|回路|网络)"
@@ -29,10 +28,10 @@ _WHITE_FILL_PATH_RE = re.compile(
 
 def _crop_norm(img: np.ndarray, bbox_norm: tuple[float, float, float, float]) -> np.ndarray:
     h, w = img.shape[:2]
-    x0 = max(0, min(w - 1, int(round(bbox_norm[0] * w))))
-    y0 = max(0, min(h - 1, int(round(bbox_norm[1] * h))))
-    x1 = max(x0 + 1, min(w, int(round(bbox_norm[2] * w))))
-    y1 = max(y0 + 1, min(h, int(round(bbox_norm[3] * h))))
+    x0 = max(0, min(w - 1, round(bbox_norm[0] * w)))
+    y0 = max(0, min(h - 1, round(bbox_norm[1] * h)))
+    x1 = max(x0 + 1, min(w, round(bbox_norm[2] * w)))
+    y1 = max(y0 + 1, min(h, round(bbox_norm[3] * h)))
     return img[y0:y1, x0:x1].copy()
 
 
@@ -95,15 +94,19 @@ def compile_l3_preview(
         )
 
     typ_path.write_text(typ_src, encoding="utf-8")
-    proc = subprocess.run(
-        [typst_bin, "compile", "--format", "png", "--ppi", "200", str(typ_path), str(png_path)],
-        cwd=str(out_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [typst_bin, "compile", "--format", "png", "--ppi", "200", str(typ_path), str(png_path)],
+            cwd=str(out_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None, "typst compile timed out after 60s"
     if proc.returncode != 0 or not png_path.exists():
         err = ((proc.stderr or "") or (proc.stdout or "") or "typst compile failed").strip()
         return False, None, err[:800]
@@ -191,7 +194,7 @@ def process_l2_figure(
                 corner_threshold=45,
                 length_threshold=2.0,
             )
-        except Exception:
+        except (TypeError, ValueError):
             vt_cfg = vtracer.Config(
                 hierarchical="stacked",
                 mode="spline",
@@ -372,7 +375,7 @@ def run_stage3(
                     images=[clean_crop_path, orig_crop_path],
                     max_image_side=1024,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fall back to L2 on any remote API error
                 last_reason = f"Flash synthesis error: {exc}"
                 break
 
@@ -417,7 +420,7 @@ def run_stage3(
                     images=[clean_crop_path, preview_png],
                     max_image_side=1024,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fall back to L2 on any remote verify error
                 last_reason = f"Flash visual-diff error: {exc}"
                 break
 

@@ -49,7 +49,7 @@ def test_html_table_to_typst_handles_colspan_and_rowspan(tmp_path: Path) -> None
         ],
     )
     cfg = FullCRConfig.from_env(offline=True)
-    typ_path, pdf_path, anchors = run_stage5(ir, {}, tmp_path / "tbl_work", cfg)
+    _typ_path, pdf_path, _anchors = run_stage5(ir, {}, tmp_path / "tbl_work", cfg)
     assert pdf_path.exists()
     with pymupdf.open(pdf_path) as doc:
         assert doc.page_count == 1
@@ -128,7 +128,7 @@ def test_box_fit_shrinks_overflowing_page_to_single_page(tmp_path: Path) -> None
 
     # With Box-Fit (2 retries, <= 8% shrink), it must fit on 1 page
     cfg = FullCRConfig.from_env(offline=True, max_boxfit_retries=2)
-    typ_path, pdf_path, anchors = run_stage5(ir, {}, tmp_path / "boxfit", cfg)
+    _typ_path, pdf_path, anchors = run_stage5(ir, {}, tmp_path / "boxfit", cfg)
     with pymupdf.open(pdf_path) as doc:
         assert doc.page_count == 1
     assert len(anchors) >= 13
@@ -158,7 +158,7 @@ def test_typst_query_extracts_exact_block_anchor_coordinates(tmp_path: Path) -> 
         "b_fig": FigureAsset(block_id="b_fig", route="L3_svg", asset_path=str(svg_file)),
     }
     cfg = FullCRConfig.from_env(offline=True)
-    typ_path, pdf_path, anchors = run_stage5(ir, figures, tmp_path / "anchors", cfg)
+    _typ_path, pdf_path, anchors = run_stage5(ir, figures, tmp_path / "anchors", cfg)
 
     anchor_map = {a.block_id: a for a in anchors}
     assert "b_p1" in anchor_map
@@ -191,7 +191,7 @@ def test_run_stage5_accepts_relative_workdir(tmp_path: Path, monkeypatch) -> Non
         ],
     )
     cfg = FullCRConfig.from_env(offline=True)
-    typ_path, pdf_path, anchors = run_stage5(ir, {}, Path("rel_work/sub"), cfg)
+    _typ_path, pdf_path, anchors = run_stage5(ir, {}, Path("rel_work/sub"), cfg)
     assert pdf_path.exists()
     assert len(anchors) == 1
 
@@ -226,7 +226,7 @@ def test_malformed_latex_and_justify_header_compile_safely_with_proper_indent_an
     )
     figures = {"b_right": FigureAsset(block_id="b_right", route="L3_svg", asset_path=str(svg_file))}
     cfg = FullCRConfig.from_env(offline=True)
-    typ_path, pdf_path, anchors = run_stage5(ir, figures, tmp_path / "hard_s5", cfg)
+    typ_path, pdf_path, _anchors = run_stage5(ir, figures, tmp_path / "hard_s5", cfg)
 
     typ_src = typ_path.read_text(encoding="utf-8")
     assert "all: true" in typ_src
@@ -334,6 +334,100 @@ def test_landscape_page_sizing_proportional_figure_width_centered_title_and_wide
         assert doc.page_count == 1
         rect = doc[0].rect
         assert rect.width > rect.height and rect.width >= 850.0, f"Expected landscape A3/A4 width >=850pt, got {rect.width}x{rect.height}"
+
+
+def test_solve_layout_bands_keeps_inline_prose_and_equation_in_reading_order_not_side_by_side() -> None:
+    """Regression (phys_p71_land): short prose + same-line display_math must NOT merge into a cross-row side_by_side grid or invert reading order."""
+    blocks = [
+        Block(id="b_039", type="paragraph", bbox_norm=(0.522, 0.517, 0.592, 0.534), reading_order=0, content="所以总光程差为"),
+        Block(id="b_040", type="display_math", bbox_norm=(0.705, 0.516, 0.970, 0.541), reading_order=1, latex=r"\delta = 2 e n_2", equation_number="(2 分)"),
+        Block(id="b_041", type="paragraph", bbox_norm=(0.522, 0.551, 0.651, 0.568), reading_order=2, content=r"由干涉加强条件 $\delta = k\lambda$，可得"),
+        Block(id="b_042", type="display_math", bbox_norm=(0.707, 0.549, 0.796, 0.572), reading_order=3, latex=r"2 e n_2 = k \lambda"),
+        Block(id="b_043", type="paragraph", bbox_norm=(0.522, 0.588, 0.629, 0.605), reading_order=4, content="由此得薄膜的可能厚度为"),
+        Block(id="b_045", type="display_math", bbox_norm=(0.695, 0.582, 0.973, 0.621), reading_order=5, latex=r"e = \frac{k\lambda}{2 n_2}", equation_number="(1 分)"),
+    ]
+    bands = solve_layout_bands(blocks, allow_multi_column=False)
+    assert all(b["kind"] == "flow" for b in bands), f"Unexpected side_by_side bands: {bands}"
+    ordered_ids = [blk.id for band in bands for blk in band["blocks"]]
+    assert ordered_ids == ["b_039", "b_040", "b_041", "b_042", "b_043", "b_045"]
+
+
+def test_latex_to_typst_math_normalizes_mineru_spaced_numbers_units_cjk_and_boxed(tmp_path: Path) -> None:
+    """MinerU 4.x spaced math tokens (5 5 2, 1 . 3 8, \\mathrm{n m}, n_{空 气}) and \\boxed{...} must normalize and compile cleanly."""
+    assert "552" in latex_to_typst_math(r"5 5 2 \times 1 0 ^ {-9}")
+    assert "10^(-9)" in latex_to_typst_math(r"5 5 2 \times 1 0 ^ {-9}")
+    assert "1.38^2" in latex_to_typst_math(r"1 . 3 8 ^ {2}")
+    assert '"nm"' in latex_to_typst_math(r"\mathrm{n m}")
+    assert '"BEQ"' in latex_to_typst_math(r"U_{\mathrm{B E Q}}")
+    cjk_typ = latex_to_typst_math(r"n _ {空 气} < n _ {玻 璃}")
+    assert "空气" in cjk_typ and "玻璃" in cjk_typ
+
+    boxed_typ = latex_to_typst_math(r"\boxed{U = I R}")
+    assert "boxed" not in boxed_typ
+
+    # Compile a real Typst page containing all normalized expressions
+    ir = PageIR(
+        page_idx=0,
+        page_meta=PageMeta(width_px=1000, height_px=1400, aspect_ratio=1000 / 1400),
+        blocks=[
+            Block(id="m1", type="display_math", bbox_norm=(0.1, 0.1, 0.9, 0.2), reading_order=0, latex=r"e = \frac{5 5 2 \times 1 0 ^ {-9}}{1 . 3 8 ^ {2}} = 2 3 3 \mathrm{n m}"),
+            Block(id="m2", type="display_math", bbox_norm=(0.1, 0.25, 0.9, 0.35), reading_order=1, latex=r"\boxed{U_{\mathrm{B E Q}} = 0.7 \mathrm{V}}"),
+            Block(id="m3", type="paragraph", bbox_norm=(0.1, 0.4, 0.9, 0.5), reading_order=2, content=r"因为 $n _ {空 气} < n _ {玻 璃}$，成立。"),
+        ],
+    )
+    cfg = FullCRConfig.from_env(offline=True)
+    _, pdf_path, _ = run_stage5(ir, {}, tmp_path / "math_norm", cfg)
+    with pymupdf.open(pdf_path) as doc:
+        txt = doc[0].get_text()
+        assert "552" in txt and "1.38" in txt and "233" in txt
+
+
+def test_l3_cetz_code_with_inline_import_deduplicates_imports_to_file_top() -> None:
+    """When Flash returns L3_cetz code with a leading #import, render_page_typst must hoist/deduplicate it rather than nesting #import inside align(center)[...]."""
+    ir = PageIR(
+        page_idx=0,
+        page_meta=PageMeta(width_px=800, height_px=1120, aspect_ratio=800 / 1120),
+        blocks=[Block(id="f1", type="figure", bbox_norm=(0.1, 0.1, 0.9, 0.4), reading_order=0)],
+    )
+    figs = {
+        "f1": FigureAsset(
+            block_id="f1",
+            route="L3_cetz",
+            code='#import "@preview/cetz:0.3.4"\n#cetz.canvas({ import cetz.draw: *; rect((0,0),(2,1)) })',
+        )
+    }
+    typ = render_page_typst(ir, figs)
+    assert typ.count('#import "@preview/cetz:0.3.4"') == 1
+    assert 'align(center)[#import' not in typ
+
+
+def test_centered_figure_anchor_x_pt_matches_actual_centered_image_left_edge(tmp_path: Path) -> None:
+    """Centered narrow figures must report x_pt at the actual centered image left edge (not the column left margin)."""
+    svg_file = tmp_path / "narrow.svg"
+    svg_file.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">'
+        '<rect x="5" y="5" width="190" height="110" fill="none" stroke="#000" stroke-width="2"/>'
+        "</svg>",
+        encoding="utf-8",
+    )
+    ir = PageIR(
+        page_idx=0,
+        page_meta=PageMeta(width_px=1000, height_px=1400, aspect_ratio=1000 / 1400),
+        blocks=[
+            Block(id="f_center", type="figure", bbox_norm=(0.30, 0.20, 0.70, 0.40), reading_order=0),
+        ],
+    )
+    figs = {"f_center": FigureAsset(block_id="f_center", route="L2_svg", asset_path=str(svg_file))}
+    cfg = FullCRConfig.from_env(offline=True)
+    _, pdf_path, anchors = run_stage5(ir, figs, tmp_path / "center_anchor", cfg)
+
+    anc = next(a for a in anchors if a.block_id == "f_center")
+    with pymupdf.open(pdf_path) as doc:
+        page_w = doc[0].rect.width
+    assert anc.width_pt is not None and anc.width_pt < page_w * 0.6
+    expected_left_x = (page_w - anc.width_pt) * 0.5
+    assert abs(anc.x_pt - expected_left_x) <= 10.0, f"Expected centered x_pt ~{expected_left_x:.1f}, got {anc.x_pt:.1f}"
+
 
 
 

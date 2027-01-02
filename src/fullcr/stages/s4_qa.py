@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from fullcr.config import FullCRConfig
 from fullcr.flash_client import FlashAPIError, FlashClientProtocol
 from fullcr.schema import (
@@ -17,7 +19,6 @@ from fullcr.schema import (
     ReaderNote,
     RollingContext,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ _LAYOUT_FLUFF_RE = re.compile(
 )
 
 _LATEX_CMD_RE = re.compile(r"\\(?:dot|ddot|bar|hat|vec|tilde|mathrm|mathbf|text)\{([^}]*)\}")
+_TAG_STRIP_RE = re.compile(r"\s*\\tag\{[^}]*\}\s*$")
 _SYMBOL_DEF_RE = re.compile(r"([\u4e00-\u9fff]{2,8})\s*([A-Za-z](?:_[A-Za-z0-9]+)?)")
 _ID_SPLIT_RE = re.compile(r"^([a-z]+)0*(\d+)$")
 
@@ -234,7 +236,7 @@ def _sanitize_reader_notes(
     valid_block_ids: set[str],
 ) -> list[ReaderNote]:
     out: list[ReaderNote] = []
-    fallback_id = sorted(valid_block_ids)[0] if valid_block_ids else "b_001"
+    fallback_id = min(valid_block_ids) if valid_block_ids else "b_001"
     for item in raw_notes:
         if not isinstance(item, dict):
             continue
@@ -281,7 +283,7 @@ def update_rolling_context(context: RollingContext, page_ir: PageIR) -> RollingC
 _QA_SYSTEM_PROMPT = (
     "你是严谨的理工科教材数字化质量核查专家。请对照压缩后的展平书页原图与本地 OCR 解析的 PageIR JSON，执行三项严格分离的任务：\n"
     "1) ocr_patches：仅对对照原图确凿可见的纯印刷 OCR 漏识/错字提出最小补丁（如漏掉的相量点号 \\dot{U}/\\dot{I}、误识的希腊字母/上下标如 \\mu/n/r/\\pi -> \\gamma x 或 Z_i -> Z_2/Z_c、汉字错别字如“人射波”->“入射波”、或需移除被误当正文读入的页边手写块 field='drop_block'）。若黑笔涂点导致 OCR 识别出明显不可能的乱码符号（如运算符被误识为 \\bullet 或“且”），可在 ocr_patches 中恢复底层的正确印刷符号并同时在 content_annotations 中添加 ink_obscured 批注提示读者。严禁改写作者措辞，严禁静默修改原书印刷勘误。\n"
-    "   每条元素必须严格原样保留 PageIR 中的 id（含下划线如 b_004），使用字段：{\"block_id\": \"来自PageIR的完整id\", \"field\": \"latex\"|\"content\"|\"drop_block\", \"old_value\": \"原块完整字符串\", \"new_value\": \"修正后的完整字符串\", \"visual_evidence\": \"原图可见依据\"}\n"
+    "   每条元素必须严格原样保留 PageIR 中的 id（含下划线如 b_004），display_math 块仅使用 field='latex'（勿重复修改 content），使用字段：{\"block_id\": \"来自PageIR的完整id\", \"field\": \"latex\"|\"content\"|\"drop_block\", \"old_value\": \"原块完整字符串\", \"new_value\": \"修正后的完整字符串\", \"visual_evidence\": \"原图可见依据\"}\n"
     "2) content_annotations：仅针对实质性内容问题输出简短批注（每条 note 严格 <=60 汉字！）。重点核查原图中被黑笔涂黑涂改的符号/数字（category='ink_obscured'）、公式正负号前后矛盾（category='formula_consistency'）、疑似原书印刷勘误（category='possible_erratum'）、引用编号核对（category='terminology_or_ref'）。严禁输出任何排版/字号/边距/清晰度/OCR调试废话。若整页无实质内容问题则返回 []。\n"
     "   每条元素必须严格原样保留 PageIR 中的 id（含下划线如 b_006），使用字段：{\"target_block_id\": \"来自PageIR的完整id\", \"category\": \"ink_obscured\"|\"formula_consistency\"|\"possible_erratum\"|\"terminology_or_ref\", \"note\": \"<=60字简短内容批注\"}\n"
     "3) reader_notes：仅转写写在页边空白或段间的独立手写文字笔记或推导（纯铅笔下划线、画圈等无文字标记忽略）。\n"
@@ -291,10 +293,11 @@ _QA_SYSTEM_PROMPT = (
 
 
 def _normalize_raw_patches(raw_items: list[Any], page_ir: PageIR) -> list[OcrPatch]:
-    """Normalize minor LLM key/ID aliases and expand unique substring patches into full-block patches."""
+    """Normalize minor LLM key/ID aliases, coerce display_math content->latex, and deduplicate."""
     block_map = {b.id: b for b in page_ir.blocks}
     valid_ids = set(block_map.keys())
     out: list[OcrPatch] = []
+    seen_keys: set[tuple[str, str, str]] = set()
     for p in raw_items:
         if not isinstance(p, dict):
             continue
@@ -308,24 +311,33 @@ def _normalize_raw_patches(raw_items: list[Any], page_ir: PageIR) -> list[OcrPat
             continue
 
         blk = block_map.get(bid)
+        if blk is not None and blk.type == "display_math" and field == "content":
+            field = "latex"
+            old_val = _TAG_STRIP_RE.sub("", old_val).strip()
+            new_val = _TAG_STRIP_RE.sub("", new_val).strip()
+
         if blk is not None and field in {"latex", "content"} and old_val and new_val:
             current = (blk.latex or "") if field == "latex" else blk.content
             if current and old_val != current and current.count(old_val) == 1:
                 new_val = current.replace(old_val, new_val, 1)
                 old_val = current
 
-        try:
-            out.append(
-                OcrPatch(
-                    block_id=bid,
-                    field=field,  # type: ignore[arg-type]
-                    old_value=old_val,
-                    new_value=new_val,
-                    visual_evidence=evidence,
-                )
-            )
-        except Exception:
+        dedup_key = (bid, field, new_val.strip())
+        if dedup_key in seen_keys:
             continue
+
+        try:
+            patch_obj = OcrPatch(
+                block_id=bid,
+                field=field,  # type: ignore[arg-type]
+                old_value=old_val,
+                new_value=new_val,
+                visual_evidence=evidence,
+            )
+            seen_keys.add(dedup_key)
+            out.append(patch_obj)
+        except ValidationError as exc:
+            logger.debug("Skipping malformed OCR patch %r: %s", p, exc)
     return out
 
 
@@ -349,17 +361,20 @@ def run_stage4(
         (workdir / "qa_annotations.json").write_text(empty_qa.model_dump_json(indent=2), encoding="utf-8")
         return page_ir, empty_qa, next_ctx
 
-    compact_blocks = [
-        {
+    compact_blocks: list[dict[str, Any]] = []
+    for b in page_ir.blocks:
+        item: dict[str, Any] = {
             "id": b.id,
             "type": b.type,
-            "content": b.content,
-            "latex": b.latex,
-            "equation_number": b.equation_number,
             "is_margin_candidate": b.is_margin_candidate,
         }
-        for b in page_ir.blocks
-    ]
+        if b.type == "display_math":
+            item["latex"] = b.latex
+            if b.equation_number:
+                item["equation_number"] = b.equation_number
+        else:
+            item["content"] = b.content
+        compact_blocks.append(item)
     ctx_str = ctx.to_compact_text()
     user_prompt = (
         (f"跨页上下文：\n{ctx_str}\n\n" if ctx_str else "")
@@ -391,7 +406,7 @@ def run_stage4(
     patched_ir, audit_entries = validate_and_apply_patches(page_ir, raw_patches)
     applied_patches = [
         patch
-        for patch, audit in zip(raw_patches, audit_entries)
+        for patch, audit in zip(raw_patches, audit_entries, strict=True)
         if audit.get("status") == "applied"
     ]
     valid_ids = {b.id for b in patched_ir.blocks}

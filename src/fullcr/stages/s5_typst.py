@@ -15,10 +15,15 @@ import tex2typst
 from fullcr.config import FullCRConfig
 from fullcr.schema import AnchorCoord, Block, FigureAsset, PageIR
 
-
 _INLINE_MATH_RE = re.compile(r"\$([^$\n]+?)\$")
 _TYPST_ESCAPE_RE = re.compile(r"([#*_<>@\\\[\]`$])")
 _LENGTH_PT_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(pt|mm|cm|in)$")
+_SPACED_DIGITS_RE = re.compile(r"(?<=\d)\s+(?=\d)")
+_SPACED_DECIMAL_RE = re.compile(r"(?<=\d)\s*\.\s*(?=\d)")
+_SPACED_CJK_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+_ROMAN_MACRO_RE = re.compile(r"(\\(?:mathrm|text|mathbf|operatorname))\{([^{}]+)\}")
+_SPACED_SINGLE_LETTERS_RE = re.compile(r"^[A-Za-z](?:\s+[A-Za-z]){1,7}$")
+_CETZ_IMPORT_LINE_RE = re.compile(r"^\s*#import\s+.+$")
 
 
 @lru_cache(maxsize=4)
@@ -30,12 +35,13 @@ def _query_available_typst_fonts(typst_bin: str = "typst") -> tuple[str, ...]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15,
             check=False,
         )
         if proc.returncode == 0:
             return tuple(line.strip() for line in (proc.stdout or "").splitlines() if line.strip())
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        return ()
     return ()
 
 
@@ -84,6 +90,47 @@ def _safe_math_literal(raw: str) -> str:
     return f'"{escaped}"'
 
 
+def _extract_balanced_macro_arg(text: str, macro_prefix: str) -> tuple[str, str, str] | None:
+    """Find first occurrence of macro_prefix{...} with balanced braces, returning (before, inner, after)."""
+    idx = text.find(macro_prefix + "{")
+    if idx == -1:
+        return None
+    brace_start = idx + len(macro_prefix)
+    depth = 0
+    i = brace_start
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[:idx], text[brace_start + 1 : i], text[i + 1 :]
+        i += 1
+    return None
+
+
+def _normalize_latex_tokens(cleaned: str) -> str:
+    """Normalize MinerU 4.x spaced digits/decimals/units/CJK tokens before LaTeX->Typst conversion."""
+    # Collapse spaces between adjacent digits (e.g. "5 5 2" -> "552", "1 0" -> "10") and decimals ("1 . 3 8" -> "1.38")
+    cleaned = _SPACED_DIGITS_RE.sub("", cleaned)
+    cleaned = _SPACED_DECIMAL_RE.sub(".", cleaned)
+    cleaned = _SPACED_CJK_RE.sub("", cleaned)
+
+    def _fix_roman_macro(match: re.Match[str]) -> str:
+        macro, inner = match.group(1), match.group(2).strip().strip("~")
+        inner = _SPACED_CJK_RE.sub("", inner)
+        if _SPACED_SINGLE_LETTERS_RE.match(inner):
+            inner = re.sub(r"\s+", "", inner)
+        return f"{macro}{{{inner}}}"
+
+    cleaned = _ROMAN_MACRO_RE.sub(_fix_roman_macro, cleaned)
+    return cleaned
+
+
 def latex_to_typst_math(latex: str) -> str:
     """Convert LaTeX math string to Typst math, preserving phasor dot(X) and upright(e), with safe compile fallback."""
     cleaned = latex.strip()
@@ -97,18 +144,46 @@ def latex_to_typst_math(latex: str) -> str:
     if not _balanced_delims(cleaned):
         return _safe_math_literal(cleaned)
 
-    # Normalize common Chinese textbook LaTeX variants before conversion
+    # Normalize common Chinese textbook LaTeX variants and MinerU spaced tokens before conversion
+    cleaned = _normalize_latex_tokens(cleaned)
     cleaned = re.sub(r"\\text\{e\}", r"\\mathrm{e}", cleaned)
     cleaned = re.sub(r"\{\\rm\s+e\}", r"\\mathrm{e}", cleaned)
     cleaned = cleaned.replace(r"\,", " ").replace(r"\;", " ").replace(r"\!", "")
 
+    # Convert \boxed{...} safely into Typst #rect(stroke: 0.5pt, inset: 3pt)[$...$]
+    boxed_split = _extract_balanced_macro_arg(cleaned, r"\boxed")
+    if boxed_split is not None:
+        before, inner, after = boxed_split
+        inner_typ = latex_to_typst_math(inner)
+        parts = [
+            latex_to_typst_math(before) if before.strip() else "",
+            f"#rect(stroke: 0.5pt, inset: 3pt)[$ {inner_typ} $]",
+            latex_to_typst_math(after) if after.strip() else "",
+        ]
+        return " ".join(p for p in parts if p).strip()
+
     try:
         typ = tex2typst.tex2typst(cleaned)
-    except Exception:
+    except Exception:  # noqa: BLE001 - tex2typst raises untyped exceptions on malformed LaTeX
         return _safe_math_literal(cleaned)
 
     # Ensure standard Chinese EE upright Euler constant if tex2typst produced plain rm("e")
     typ = re.sub(r'\brm\("e"\)', "upright(e)", typ).strip()
+    # Collapse spaced single-letter tokens inside upright(...) into quoted upright("...") so Typst
+    # renders multi-letter units/subscripts like nm, BEQ without gaps and without unknown-variable errors.
+    typ = re.sub(
+        r"(?<![A-Za-z])upright\(([A-Za-z](?:\s+[A-Za-z]){1,7})\)",
+        lambda m: f'upright("{"".join(m.group(1).split())}")',
+        typ,
+    )
+    # Collapse spaces that tex2typst inserts between CJK characters and quote bare CJK runs in Typst math
+    typ = _SPACED_CJK_RE.sub("", typ)
+    if re.search(r"[\u4e00-\u9fff]", typ):
+        quoted_parts = re.split(r'("[^"]*")', typ)
+        typ = "".join(
+            part if (idx % 2 == 1) else re.sub(r"[\u4e00-\u9fff]+", lambda m: f'"{m.group(0)}"', part)
+            for idx, part in enumerate(quoted_parts)
+        )
     # Guard against leftover raw LaTeX command backslashes that would fail Typst math compilation
     if re.search(r"\\[A-Za-z]+", typ):
         return _safe_math_literal(cleaned)
@@ -251,6 +326,50 @@ def _expand_bound_captions(
     return out
 
 
+def _order_flow_cluster(
+    cluster: list[Block],
+    eff_bbox: dict[str, tuple[float, float, float, float]],
+) -> list[Block]:
+    """Order blocks in a flow cluster top-to-bottom, keeping same-baseline items left-to-right."""
+    if len(cluster) <= 1:
+        return list(cluster)
+    by_y = sorted(cluster, key=lambda b: (eff_bbox[b.id][1], eff_bbox[b.id][0]))
+    rows: list[list[Block]] = []
+    for blk in by_y:
+        _bx0, by0, _bx1, by1 = eff_bbox[blk.id]
+        bh = max(by1 - by0, 1e-4)
+        placed = False
+        for row in rows:
+            ry0 = min(eff_bbox[r.id][1] for r in row)
+            ry1 = max(eff_bbox[r.id][3] for r in row)
+            rh = max(ry1 - ry0, 1e-4)
+            y_inter = min(by1, ry1) - max(by0, ry0)
+            if y_inter >= 0.40 * min(bh, rh) or abs(by0 - ry0) <= 0.012:
+                row.append(blk)
+                placed = True
+                break
+        if not placed:
+            rows.append([blk])
+    ordered: list[Block] = []
+    for row in rows:
+        ordered.extend(sorted(row, key=lambda b: eff_bbox[b.id][0]))
+    return ordered
+
+
+def _split_cetz_imports(code: str) -> tuple[list[str], str]:
+    """Hoist top-level #import lines out of L3 CeTZ snippets so Stage 5 never nests duplicate imports."""
+    imports: list[str] = []
+    body_lines: list[str] = []
+    for line in code.splitlines():
+        if _CETZ_IMPORT_LINE_RE.match(line):
+            imp = line.strip()
+            if imp not in imports:
+                imports.append(imp)
+        else:
+            body_lines.append(line)
+    return imports, "\n".join(body_lines).strip()
+
+
 def solve_layout_bands(blocks: list[Block], *, allow_multi_column: bool = True) -> list[dict[str, Any]]:
     """Partition body blocks into horizontal flow, side-by-side grid, or multi-column bands."""
     body = [b for b in blocks if b.type not in {"header", "footer", "page_number"}]
@@ -318,25 +437,33 @@ def solve_layout_bands(blocks: list[Block], *, allow_multi_column: bool = True) 
     for cluster in clusters:
         if len(cluster) >= 2:
             # Find best horizontal split separating disjoint left/right subsets
+            has_visual = any(b.type in {"figure", "table"} for b in cluster)
             xs = sorted({eff_bbox[b.id][2] for b in cluster})
             best_split: tuple[list[Block], list[Block], float] | None = None
             for split_x in xs[:-1]:
                 left = [b for b in cluster if eff_bbox[b.id][2] <= split_x + 0.02]
                 right = [b for b in cluster if eff_bbox[b.id][0] >= split_x - 0.02 and b not in left]
                 if left and right and len(left) + len(right) == len(cluster):
+                    left_h = max(eff_bbox[b.id][3] for b in left) - min(eff_bbox[b.id][1] for b in left)
+                    right_h = max(eff_bbox[b.id][3] for b in right) - min(eff_bbox[b.id][1] for b in right)
+                    # Only promote text-only overlaps to side_by_side if both sides form tall multi-line columns;
+                    # short single-line "intro prose + equation" rows stay in natural reading-order flow.
+                    if not has_visual and not (left_h >= 0.06 and right_h >= 0.06):
+                        continue
                     lw = max(eff_bbox[b.id][2] for b in left) - min(eff_bbox[b.id][0] for b in left)
                     rw = max(eff_bbox[b.id][2] for b in right) - min(eff_bbox[b.id][0] for b in right)
                     ratio = max(0.28, min(0.72, lw / max(lw + rw, 1e-6)))
                     best_split = (
-                        _expand_bound_captions(sorted(left, key=lambda b: eff_bbox[b.id][1]), bound_captions),
-                        _expand_bound_captions(sorted(right, key=lambda b: eff_bbox[b.id][1]), bound_captions),
+                        _expand_bound_captions(_order_flow_cluster(left, eff_bbox), bound_captions),
+                        _expand_bound_captions(_order_flow_cluster(right, eff_bbox), bound_captions),
                         round(ratio, 3),
                     )
                     break
             if best_split is not None:
                 left_b, right_b, l_ratio = best_split
                 if (
-                    bands
+                    has_visual
+                    and bands
                     and bands[-1]["kind"] == "side_by_side"
                     and abs(bands[-1]["left_ratio"] - l_ratio) <= 0.18
                 ):
@@ -354,7 +481,7 @@ def solve_layout_bands(blocks: list[Block], *, allow_multi_column: bool = True) 
                     )
                 continue
 
-        expanded = _expand_bound_captions(cluster, bound_captions)
+        expanded = _expand_bound_captions(_order_flow_cluster(cluster, eff_bbox), bound_captions)
         if bands and bands[-1]["kind"] == "flow":
             bands[-1]["blocks"].extend(expanded)
         else:
@@ -449,7 +576,8 @@ def _render_block_typst(
         width_pct = max(25.0, min(96.0, (fig_norm_w / max(container_norm_w, 0.14)) * 100.0))
         if asset is not None:
             if asset.route == "L3_cetz" and asset.code:
-                inner = asset.code
+                _, cetz_body = _split_cetz_imports(asset.code)
+                inner = cetz_body or asset.code
             elif asset.asset_path:
                 rel = (
                     _stage_asset_relative(asset.asset_path, workdir, block.id)
@@ -461,15 +589,16 @@ def _render_block_typst(
         return (
             "#block(above: 0.35em, below: 0.2em, width: 100%)[\n"
             "  #layout(avail => {\n"
-            f"    let raw_fig = align(center)[{inner}]\n"
+            f"    let raw_fig = [{inner}]\n"
             "    let raw_sz = measure(raw_fig, width: avail.width)\n"
             "    let fig = if raw_sz.width > avail.width and raw_sz.width > 0pt {\n"
             "      let k = avail.width / raw_sz.width * 100%\n"
-            "      align(center)[#scale(x: k, y: k, reflow: true)[#raw_fig]]\n"
+            "      scale(x: k, y: k, reflow: true)[#raw_fig]\n"
             "    } else { raw_fig }\n"
             "    let sz = measure(fig, width: avail.width)\n"
-            f'    [#context [#metadata((id: "{block.id}", pos: here().position(), size: (width: sz.width, height: sz.height))) <fullcr-anchor>]]\n'
-            "    fig\n"
+            "    let x_off = calc.max(0pt, (avail.width - sz.width) / 2)\n"
+            f'    [#context [#metadata((id: "{block.id}", pos: here().position(), x_offset: x_off, size: (width: sz.width, height: sz.height))) <fullcr-anchor>]]\n'
+            "    align(center)[#fig]\n"
             "  })\n"
             "]\n"
         )
@@ -578,20 +707,33 @@ def render_page_typst(
         f_align = raw_f_align if raw_f_align in {"left", "center", "right"} else "center"
         footer_expr = f'align({f_align})[#text(size: 0.85em)[{f_txt}]]'
 
-    needs_cetz = any(a.route == "L3_cetz" for a in figures.values())
-    needs_zap = any(
-        a.route == "L3_cetz" and a.code and bool(re.search(r"(?:\bzap\.|@preview/zap)", a.code))
-        for a in figures.values()
-    )
     imports: list[str] = []
-    if needs_cetz:
-        imports.append('#import "@preview/cetz:0.3.4"')
-    if needs_zap:
+    has_cetz_import = False
+    has_zap_import = False
+    needs_cetz = False
+    needs_zap = False
+    for a in figures.values():
+        if a.route == "L3_cetz":
+            needs_cetz = True
+            if a.code:
+                fig_imports, body = _split_cetz_imports(a.code)
+                for imp in fig_imports:
+                    if imp not in imports:
+                        imports.append(imp)
+                    if "@preview/cetz" in imp:
+                        has_cetz_import = True
+                    if "@preview/zap" in imp:
+                        has_zap_import = True
+                if re.search(r"(?:\bzap\.|@preview/zap)", body):
+                    needs_zap = True
+    if needs_cetz and not has_cetz_import:
+        imports.insert(0, '#import "@preview/cetz:0.3.4"')
+    if needs_zap and not has_zap_import:
         imports.append('#import "@preview/zap:0.6.0"')
 
     preamble = "\n".join(
-        imports
-        + [
+        [
+            *imports,
             "#set page(",
             f"  width: {w_mm:.1f}mm,",
             f"  height: {h_mm:.1f}mm,",
@@ -633,15 +775,19 @@ def _length_to_pt(raw: Any) -> float:
 
 
 def _query_anchors(typ_path: Path, workdir: Path, typst_bin: str = "typst") -> list[AnchorCoord]:
-    proc = subprocess.run(
-        [typst_bin, "query", "--root", str(workdir), str(typ_path), "<fullcr-anchor>"],
-        cwd=str(workdir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [typst_bin, "query", "--root", str(workdir), str(typ_path), "<fullcr-anchor>"],
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return []
     if proc.returncode != 0 or not (proc.stdout or "").strip():
         return []
     raw_items = json.loads(proc.stdout)
@@ -657,11 +803,12 @@ def _query_anchors(typ_path: Path, workdir: Path, typst_bin: str = "typst") -> l
             continue
         w_pt = _length_to_pt(size["width"]) if isinstance(size, dict) and "width" in size else None
         h_pt = _length_to_pt(size["height"]) if isinstance(size, dict) and "height" in size else None
+        x_pt = _length_to_pt(pos.get("x", "0pt")) + _length_to_pt(val.get("x_offset", "0pt"))
         anchors.append(
             AnchorCoord(
                 block_id=bid,
                 page=max(1, int(pos.get("page", 1))),
-                x_pt=round(_length_to_pt(pos.get("x", "0pt")), 2),
+                x_pt=round(x_pt, 2),
                 y_pt=round(_length_to_pt(pos.get("y", "0pt")), 2),
                 width_pt=round(w_pt, 2) if w_pt is not None else None,
                 height_pt=round(h_pt, 2) if h_pt is not None else None,
@@ -704,15 +851,19 @@ def run_stage5(
         )
         typ_path.write_text(typ_src, encoding="utf-8")
 
-        proc = subprocess.run(
-            [config.typst_bin, "compile", "--root", str(workdir), str(typ_path), str(raw_pdf_path)],
-            cwd=str(workdir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [config.typst_bin, "compile", "--root", str(workdir), str(typ_path), str(raw_pdf_path)],
+                cwd=str(workdir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Typst compile timed out after 60s") from exc
         if proc.returncode != 0:
             last_err = (proc.stderr or "") or (proc.stdout or "")
             raise RuntimeError(f"Typst compile failed: {last_err}")

@@ -7,7 +7,6 @@ from fullcr.schema import Block, OcrPatch, PageIR, PageMeta, RollingContext
 from fullcr.stages.s4_qa import (
     run_stage4,
     sanitize_qa_annotations,
-    update_rolling_context,
     validate_and_apply_patches,
 )
 
@@ -374,6 +373,61 @@ def test_stage4_resolves_normalized_block_ids_missing_underscore_for_patches_and
     assert qa_res.content_annotations[0].target_block_id == "b_002"
     assert len(qa_res.reader_notes) == 1
     assert qa_res.reader_notes[0].nearest_block_id == "b_002"
+
+
+def test_stage4_omits_redundant_content_for_display_math_and_normalizes_content_patch_on_math_block(
+    tmp_path: Path,
+) -> None:
+    """display_math blocks must not send duplicate content to Flash, and content patches on display_math normalize/dedup to latex."""
+    ir = _sample_ir()
+    ir.blocks[1].content = (ir.blocks[1].latex or "") + r"\tag{17-41b}"
+    orig = tmp_path / "orig.png"
+    orig.write_bytes(b"fake")
+    seen_prompt: list[str] = []
+
+    class DupMathPatchFlash:
+        def generate_json(self, system_prompt: str, user_prompt: str, images: list[Path] | None = None, max_image_side: int = 1024) -> dict[str, Any]:
+            seen_prompt.append(user_prompt)
+            return {
+                "ocr_patches": [
+                    {
+                        "block_id": "b_002",
+                        "field": "content",
+                        "old_value": ir.blocks[1].content,
+                        "new_value": r"\dot{I} = \frac{1}{2Z_c}(U_1 + Z_c I_1)\mathrm{e}^{-\gamma x} - \frac{1}{2Z_c}(U_1 - Z_c I_1)\mathrm{e}^{\gamma x} = I^+ + I^-\tag{17-41b}",
+                        "visual_evidence": "原图左端为 \\dot{I}",
+                    },
+                    {
+                        "block_id": "b_002",
+                        "field": "latex",
+                        "old_value": ir.blocks[1].latex,
+                        "new_value": r"\dot{I} = \frac{1}{2Z_c}(U_1 + Z_c I_1)\mathrm{e}^{-\gamma x} - \frac{1}{2Z_c}(U_1 - Z_c I_1)\mathrm{e}^{\gamma x} = I^+ + I^-",
+                        "visual_evidence": "原图左端为 \\dot{I}",
+                    },
+                ],
+                "content_annotations": [],
+                "reader_notes": [],
+            }
+
+    cfg = FullCRConfig.from_env(flash_api_key="dummy", offline=False)
+    patched_ir, qa_res, _ = run_stage4(ir, orig, tmp_path / "dedup_math", cfg, DupMathPatchFlash())
+
+    # Prompt compact_blocks must omit redundant "content" for display_math
+    payload_str = seen_prompt[0].split("本页 PageIR 块列表：\n", 1)[1]
+    sent_blocks = json.loads(payload_str)
+    math_sent = next(b for b in sent_blocks if b["id"] == "b_002")
+    assert "content" not in math_sent
+    assert "latex" in math_sent
+
+    # Normalized & deduplicated into 1 applied latex patch (no rejected:content_on_non_text_block)
+    audit = json.loads((tmp_path / "dedup_math" / "audit.json").read_text(encoding="utf-8"))
+    assert len(audit) == 1
+    assert audit[0]["status"] == "applied"
+    assert audit[0]["field"] == "latex"
+    assert r"\tag{" not in (patched_ir.blocks[1].latex or "")
+    assert (patched_ir.blocks[1].latex or "").startswith(r"\dot{I}")
+    assert len(qa_res.ocr_patches) == 1
+
 
 
 
